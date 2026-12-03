@@ -6,6 +6,7 @@ across resumes so that repeated restarts cannot accumulate tolerance drift.
 """
 from dataclasses import fields, is_dataclass
 from collections.abc import Mapping
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -250,6 +251,59 @@ def _molecular_inputs(mol):
                 charge=int(mol.charge), spin=int(mol.spin),
                 basis=getattr(mol, '_basis', None), ecp=getattr(mol, '_ecp', None),
                 cart=bool(getattr(mol, 'cart', False)))
+
+
+@contextmanager
+def scf_stage_checkpoint(checkpoint_dir, mf, *, resume=False):
+    """Persist native RHF iterations and optional SGX coarse completion.
+
+    This hidden preparation checkpoint survives recovery before CC has a
+    manifest. Its identity includes the molecule and both grids' settings.
+    """
+    if checkpoint_dir is None or mf.max_cycle <= 0:
+        yield
+        return
+    from pyscf import lib
+    from pyscfad.scf._iteration_checkpoint import NativeSCFCheckpoint
+    from pyscfad.sgx._grid_sequence import NativeGridSequence
+    obj = getattr(mf, 'with_df', None)
+    path = Path(checkpoint_dir).expanduser().resolve() / '.scf-stages'
+    payload = dict(inputs=_molecular_inputs(mf.mol), scf=_scf_settings(mf)['scf'])
+    if isinstance(mf, NativeGridSequence):
+        payload['sgx'] = dict(auxbasis=obj.auxbasis, grid_level=obj.grids_level_f,
+                             fit_ovlp=obj.fit_ovlp, integral_backend=obj._integral_backend,
+                             accuracy=obj._sgx_accuracy,
+                             coarse_conv_factor=mf._sgx_coarse_conv_factor)
+        # Preserve the identity of existing two-stage preparation checkpoints.
+        if not mf._sgx_grid_sequence:
+            payload['sgx']['grid_sequence'] = False
+        method = 'sgx-coarse-scf'
+    else:
+        payload['df'] = dict(auxbasis=getattr(obj, 'auxbasis', None),
+                             enabled=obj is not None, only_dfj=getattr(mf, 'only_dfj', False))
+        method = 'native-scf'
+    manager = storage.RestartManager(path,
+        resume=resume and (path / 'run.json').is_file(),
+        method=method, scientific_payload=payload)
+    had_checkpoint = '_scf_stage_checkpoint' in mf.__dict__
+    previous = getattr(mf, '_scf_stage_checkpoint', None)
+    original_class = mf.__class__
+    try:
+        if not isinstance(mf, NativeSCFCheckpoint):
+            lib.set_class(mf, (NativeSCFCheckpoint, original_class))
+        mf._scf_stage_checkpoint = manager
+        yield
+    finally:
+        if had_checkpoint:
+            mf._scf_stage_checkpoint = previous
+        else:
+            mf.__dict__.pop('_scf_stage_checkpoint', None)
+        mf.__class__ = original_class
+        manager.close()
+
+
+# Compatibility for callers of the original two-stage-only context manager.
+coarse_scf_checkpoint = scf_stage_checkpoint
 
 
 def _validate_molecular_inputs(manifest, mol):

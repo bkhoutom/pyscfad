@@ -815,6 +815,31 @@ and final-grid response solve. This applies to in-memory DF, disk-backed DF,
 and DF-J/SGX-K, with or without a checkpoint directory. Output records
 `scf_response_source="converged_reference"`.
 
+With `--checkpoint-dir`, iteration checkpointing applies to single-stage
+SCF as well as two-stage SGX. This includes ordinary DF-SCF, SGX grid level
+zero, and SGX with `--no-sgx-grid-sequence` (Python: `grid_sequence=False`).
+The same flag disables coarse-to-fine sequencing for both SCF and lambda;
+the requested final SGX grid is unchanged.
+
+For two-stage SGX, the runner commits the completed coarse SCF
+density to `.scf-stages/records/scf-coarse-converged/state.h5` before starting
+the fine-grid solve. Each completed SCF iteration on the final/single grid atomically replaces
+`.scf-stages/records/scf-fine-iterate/state.h5` with its density, energy and
+cycle number; the final convergence-check density is saved too. This uses the
+iteration's existing arrays without additional J/K builds. An interruption
+during replacement leaves the previous committed density intact.
+After an interruption during fine SCF, `--resume` starts directly on the fine
+grid from the latest saved fine density, falling back to the coarse density
+only if no fine iteration has been saved. DIIS starts fresh; its history and
+an unfinished iteration are not retained. It does not repeat coarse SCF.
+The checkpoint validates geometry, basis, SGX grids/accuracy, SCF tolerances and the coarse
+tolerance factor. An interrupted coarse solve has no completed density to reuse.
+The preparation directory is independent of the later CC checkpoint, so this
+also works before domain selection or CC initialization. Single-stage runs
+use the same iteration file but do not create a coarse checkpoint. With no
+`--checkpoint-dir`, no managed density checkpoints are written. DIIS history
+is not saved in either mode.
+
 The runner restores the saved converged SCF on
 `--resume`, bypassing both cold and warm SCF iterations. It rebuilds integrals
 and the implicit SCF response at the saved density, preserving the original
@@ -872,11 +897,25 @@ domain groups are restored, and an unfinished group is recalculated. A crash
 during an atomic progress write retains the preceding committed group boundary.
 
 The final SCF adjoint now checkpoints lambda automatically whenever a serial
-CC checkpoint is active. `records/scf-lambda-iterate/state.h5` holds the latest
-GMRES restart-cycle iterate and RHS. A cycle contains at most the solver's
-`restart` number of Arnoldi iterations (20 by default); saving does not change
-that setting or the convergence tolerances. Restart supplies this lambda as
-`x0`, rebuilding the Krylov basis. It does not resume the exact old Krylov state.
+CC checkpoint is active. For SGX grid sequencing,
+`records/scf-lambda-coarse/state.h5` is committed immediately after the coarse
+warm start, before the first fine-grid GMRES residual evaluation. A restart
+uses it directly on the fine grid if no later lambda checkpoint exists, so
+even interruption in the first fine-grid block does not repeat coarse lambda.
+It is an approximate initial guess, not a convergence-certified lambda;
+the final-grid residual checks still apply.
+`records/scf-lambda-iterate/state.h5` holds the latest
+lambda vector and RHS, atomically saved after every inner GMRES iteration of
+the final-grid solve. The vector is reconstructed from the existing Krylov
+basis using a small triangular solve and a basis contraction; saving adds no
+J/K builds or response-operator evaluations. A restart block still contains at
+most the solver's `restart` number of Arnoldi iterations (20 by default), with
+unchanged convergence tolerances and true-residual checks at block boundaries.
+The record tracks inner `iterations` and completed restart `cycles`. An inner
+iterate is an initial guess, not a certified converged solution. Restart
+supplies the latest committed lambda as `x0`, rebuilding the Krylov basis; it
+does not resume the exact old Krylov state. Earlier checkpoints saved only at
+block boundaries remain readable.
 `records/scf-lambda-converged/state.h5` is committed separately, immediately
 after convergence and before the external derivative contractions. On restart,
 the current operator checks its true residual against the current RHS and

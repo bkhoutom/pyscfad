@@ -40,7 +40,7 @@ def enabled():
 
 
 class LambdaCheckpoint:
-    """Checkpoint host GMRES at restart-cycle boundaries and on convergence."""
+    """Checkpoint host GMRES at every inner iteration and on convergence."""
     def __init__(self, manager, solver):
         from . import linear_solver
         self.manager = manager
@@ -57,6 +57,7 @@ class LambdaCheckpoint:
             raise ValueError('checkpointed SCF GMRES callbacks must accept iterates (callback_type=x)')
         self.options = options
         self.cycles = 0
+        self.iterations = 0
 
     def _load(self, stage, b):
         from pyscfad.dlno_stc._restart import RestartCorruptionError
@@ -69,6 +70,7 @@ class LambdaCheckpoint:
         if record.scalars.get('schema') != 1:
             raise RestartCorruptionError('unsupported saved SCF lambda schema')
         self.cycles = int(record.scalars['cycles'])
+        self.iterations = int(record.scalars.get('iterations', 0))
         return value
 
     def threshold(self, b, kwargs):
@@ -89,14 +91,21 @@ class LambdaCheckpoint:
             if np.isfinite(residual) and residual <= self.threshold(self.b, kwargs):
                 return candidate, True
         latest = self._load('scf-lambda-iterate', self.b)
-        return (latest if latest is not None else candidate), False
+        if latest is not None or candidate is not None:
+            return (latest if latest is not None else candidate), False
+        coarse = self._load('scf-lambda-coarse', self.b)
+        log = self.options.get('log')
+        if coarse is not None and log is not None:
+            log.info('Restored coarse SCF lambda; starting directly on the final grid')
+        return coarse, False
 
     def _save(self, stage, value, **extra):
         value = np.asarray(value).reshape(self.b.shape).copy()
         if not np.isfinite(value).all():
             raise RuntimeError('refusing to checkpoint nonfinite SCF lambda')
         self.manager.save_record(stage, scalars=dict(
-            schema=1, **{'lambda': value}, rhs=self.b, cycles=self.cycles, **extra))
+            schema=1, **{'lambda': value}, rhs=self.b, cycles=self.cycles,
+            iterations=self.iterations, **extra))
 
     def solve(self, matvec, b, x0, **kwargs):
         from pyscfad._src.scipy.sparse.linalg import gmres
@@ -105,14 +114,28 @@ class LambdaCheckpoint:
         options.pop('callback_type', None)
         if x0 is not None:
             options['x0'] = x0
+        warm_start = options.pop('warm_start', None)
+        if options.get('x0') is None and warm_start is not None:
+            coarse = warm_start(matvec, b, tol=options.get('tol', 1e-5),
+                                atol=options.get('atol'), M=options.get('M'),
+                                restart=options.get('restart'), maxiter=options.get('maxiter'))
+            if coarse is not None:
+                # Commit the starting vector before even the first fine-grid
+                # GMRES residual evaluation. It is a guess, not a certified root.
+                self._save('scf-lambda-coarse', coarse)
+                options['x0'] = coarse
 
         def save_iterate(value):
-            self.cycles += 1
+            self.iterations += 1
             self._save('scf-lambda-iterate', value)
+
+        def complete_block(value):
+            self.cycles += 1
             if original_callback is not None:
                 original_callback(value)
 
-        value, info = gmres(matvec, b, callback=save_iterate, callback_type='x', **options)
+        value, info = gmres(matvec, b, callback=complete_block, callback_type='x',
+                            iterate_callback=save_iterate, **options)
         residual = np.linalg.norm(np.asarray(matvec(value)) - self.b)
         threshold = self.threshold(self.b, kwargs)
         if info != 0 or not np.isfinite(residual) or residual > threshold:

@@ -109,7 +109,7 @@ def test_saved_response_rejects_nonimplicit_mode():
             restore_scf(scf.RHF(mol), {})
 
 
-@pytest.mark.parametrize('backend', ['sgx', 'df-ooc'])
+@pytest.mark.parametrize('backend', ['sgx', 'sgx-coarse', 'df-ooc'])
 def test_lambda_and_force_assembly_resume_without_repeating_completed_work(
         tmp_path, monkeypatch, backend):
     from pyscfad.df import DF
@@ -121,9 +121,9 @@ def test_lambda_and_force_assembly_resume_without_repeating_completed_work(
         linear_solver.gen_gmres_with_default_kwargs, tol=1e-10, maxiter=100, restart=2))
 
     def new_mf(current):
-        if backend == 'sgx':
+        if backend.startswith('sgx'):
             from pyscfad.sgx import sgx_fit
-            obj = sgx_fit(scf.RHF(current), grid_level=0, fit_ovlp=True,
+            obj = sgx_fit(scf.RHF(current), grid_level=int(backend == 'sgx-coarse'), fit_ovlp=True,
                           integral_backend='generated', screening='per_pair')
         else:
             obj = scf.RHF(current).density_fit()
@@ -167,8 +167,10 @@ def test_lambda_and_force_assembly_resume_without_repeating_completed_work(
         monkeypatch.setattr(scf.hf, 'kernel', forbidden)
         monkeypatch.setattr(scf.hf.SCF, 'get_fock', forbidden)
         monkeypatch.setattr(scf.hf.RHF, 'get_veff', forbidden)
-        force_stage = 'scf-force-sgx-j' if backend == 'sgx' else 'scf-force-df-geometry'
+        force_stage = 'scf-force-sgx-j' if backend.startswith('sgx') else 'scf-force-df-geometry'
         stages = ['scf-lambda-iterate', 'scf-lambda-converged', force_stage]
+        if backend == 'sgx-coarse':
+            stages.insert(0, 'scf-lambda-coarse')
         for index, stage in enumerate(stages):
             manager = storage.RestartManager(tmp_path / 'response', resume=index > 0,
                 method='test-response', scientific_payload={'backend': backend})
@@ -181,11 +183,16 @@ def test_lambda_and_force_assembly_resume_without_repeating_completed_work(
                     evaluate(restore)
             finally:
                 manager.close()
+            if stage == 'scf-lambda-coarse':
+                from pyscfad.sgx import _grid_sequence
+                monkeypatch.setattr(_grid_sequence, 'converge_coarse_lambda', forbidden)
+                # The interruption is before fine GMRES has even started.
+                assert not (tmp_path / 'response/records/scf-lambda-iterate/state.h5').exists()
             if stage == 'scf-lambda-converged':
                 monkeypatch.setattr(response.LambdaCheckpoint, 'solve', forbidden)
 
         monkeypatch.setattr(storage, '_CHECKPOINT_EVENT_HOOK', None)
-        if backend == 'sgx':
+        if backend.startswith('sgx'):
             from pyscfad.sgx import _dfj
             monkeypatch.setattr(_dfj, 'geometry_many', forbidden)
         else:

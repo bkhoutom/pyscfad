@@ -69,6 +69,7 @@ def test_checkpoint_reports_inner_steps_and_keeps_iterate_callbacks(tmp_path):
         iterations, blocks, _ = counts(output)
         assert iterations == len(expected)
         assert blocks == obj.load_record('scf-lambda-converged').scalars['cycles']
+        assert iterations == obj.load_record('scf-lambda-converged').scalars['iterations']
         np.testing.assert_allclose(matrix @ answer, rhs, atol=1e-9)
     finally:
         obj.close()

@@ -14,7 +14,7 @@ import numpy as np
 _active = ContextVar('pyscfad_solver_memory', default=())
 
 
-def gmres_workspace(n, dtype, restart=None, preconditioned=False):
+def gmres_workspace(n, dtype, restart=None, preconditioned=False, *, extra_vectors=0):
     """Plan SciPy GMRES storage from the actual flattened RHS and options.
 
     Basis and small-array sizes follow SciPy's restarted GMRES. Working
@@ -30,7 +30,9 @@ def gmres_workspace(n, dtype, restart=None, preconditioned=False):
     dtype = np.dtype(dtype)
     vector_bytes = n * dtype.itemsize
     basis_bytes = (restart + 1) * vector_bytes
-    working_vectors = 7 + int(preconditioned)
+    # Inner-iterate checkpoints also retain the reconstructed solution and
+    # serialization copies while the Arnoldi working vectors remain live.
+    working_vectors = 7 + int(preconditioned) + int(extra_vectors)
     working_bytes = working_vectors * vector_bytes
     # Hessenberg matrix, Givens rotations, residual coefficients and y.
     small_bytes = (restart*(restart+1) + 2*restart + restart+1 + restart)*dtype.itemsize
@@ -42,8 +44,8 @@ def gmres_workspace(n, dtype, restart=None, preconditioned=False):
 
 
 @contextmanager
-def reserve_gmres(n, dtype, restart=None, preconditioned=False):
-    plan = gmres_workspace(n, dtype, restart, preconditioned)
+def reserve_gmres(n, dtype, restart=None, preconditioned=False, *, extra_vectors=0):
+    plan = gmres_workspace(n, dtype, restart, preconditioned, extra_vectors=extra_vectors)
     token = _active.set(_active.get() + (plan,))
     try:
         yield plan

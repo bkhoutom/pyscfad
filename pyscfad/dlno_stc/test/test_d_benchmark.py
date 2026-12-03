@@ -41,8 +41,11 @@ def test_benchmark_rejects_output_from_other_density_before_scf(tmp_path, saved,
     assert path.read_text() == original
 
 
-@pytest.mark.parametrize('backend', ['df', 'df-ooc', 'sgx'])
-def test_fresh_benchmark_reuses_native_scf_with_orbital_response(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize('backend,resume_fine', [
+    ('df', False), ('df-ooc', False), ('sgx', False), ('sgx', True),
+    ('sgx-single', True), ('sgx-zero', True), ('df', True), ('df-ooc', True)])
+def test_fresh_benchmark_reuses_native_scf_with_orbital_response(
+        tmp_path, monkeypatch, backend, resume_fine):
     """Exercise the actual fresh builder and compare against its former warm solve."""
     import importlib.util
     import jax
@@ -53,11 +56,23 @@ def test_fresh_benchmark_reuses_native_scf_with_orbital_response(tmp_path, monke
     from pyscfad import config_update, scf
     from pyscfad.dlno_stc import ccsd, driver
     from pyscfad.dlno_stc import _ccsd_restart_reference as reference
+    from pyscfad.dlno_stc import _restart as storage
     from pyscfad.lno.ccsd import RCCSD
     from pyscfad.tools.linear_solver import eager_gmres
 
     native_rhf = native_scf.RHF
+    is_sgx = backend.startswith('sgx')
+    grid_level = 0 if backend == 'sgx-zero' else 1
+    grid_sequence = backend != 'sgx-single'
+    two_stage = is_sgx and grid_sequence and grid_level > 0
     finished_references = []
+    coarse_runs = []
+    fine_starts = []
+    resume_density = []
+    interruption = {'stage': 'coarse' if resume_fine else None}
+
+    class Interrupted(RuntimeError):
+        pass
 
     def tracked_reference(*args, **kwargs):
         mf = native_rhf(*args, **kwargs)
@@ -72,8 +87,24 @@ def test_fresh_benchmark_reuses_native_scf_with_orbital_response(tmp_path, monke
             finished_references.append({name: np.array(envs[name], copy=True)
                                         for name in ('fock', 'e_tot', 'mo_energy')})
 
+        def check_grid(envs):
+            if two_stage and envs['mf'].with_df.grids_level_f == 0:
+                assert not coarse_runs, 'resume repeated the completed coarse SCF'
+                coarse_runs.append(True)
+            else:
+                fine_starts.append(np.array(envs['dm'], copy=True))
+                if resume_density:
+                    np.testing.assert_array_equal(envs['dm'], resume_density[-1])
+
+        def interrupt_fine(envs):
+            if (interruption['stage'] == 'fine'
+                    and (not two_stage or envs['mf'].with_df.grids_level_f == grid_level)):
+                raise Interrupted('fine SCF iteration')
+
         mf.get_fock = require_existing_potential
         mf.post_kernel = record_finished_reference
+        mf.pre_kernel = check_grid
+        mf.callback = interrupt_fine
         return mf
 
     monkeypatch.setattr(native_scf, 'RHF', tracked_reference)
@@ -95,8 +126,10 @@ def test_fresh_benchmark_reuses_native_scf_with_orbital_response(tmp_path, monke
     monkeypatch.setattr(sys, 'argv', ['benchmark', '--threads', '1', '--basis', 'sto-3g',
         '--xyz-file', str(xyz), '--frozen', '1', '--boys-grouping', 'atom', '--verbose', '0',
         '--output-dir', str(output), '--checkpoint-dir', str(checkpoint),
-        '--scf-jk', 'dfj-sgx' if backend == 'sgx' else 'df',
-        '--sgx-grid-level', '1', '--df-storage', 'outcore' if backend == 'df-ooc' else 'incore'])
+        '--scf-jk', 'dfj-sgx' if is_sgx else 'df',
+        '--sgx-grid-level', str(grid_level), '--df-storage', 'outcore' if backend == 'df-ooc' else 'incore'])
+    if not grid_sequence:
+        monkeypatch.setattr(sys, 'argv', sys.argv + ['--no-sgx-grid-sequence'])
 
     class ReachedFragments(Exception):
         pass
@@ -130,7 +163,7 @@ def test_fresh_benchmark_reuses_native_scf_with_orbital_response(tmp_path, monke
             guard.setattr(scf.hf.SCF, 'get_fock', forbidden)
             guard.setattr(scf.hf.RHF, 'get_veff', forbidden)
             coarse_calls = []
-            if backend == 'sgx':
+            if is_sgx:
                 from pyscfad.sgx import _grid_sequence
                 coarse_lambda = _grid_sequence.converge_coarse_lambda
 
@@ -140,8 +173,10 @@ def test_fresh_benchmark_reuses_native_scf_with_orbital_response(tmp_path, monke
 
                 guard.setattr(_grid_sequence, 'converge_coarse_lambda', tracked_coarse_lambda)
             actual, value, gradient = evaluate(mol, build)
-            if backend == 'sgx':
+            if two_stage:
                 assert coarse_calls, 'reference reuse lost the coarse-grid lambda warm start'
+            else:
+                assert not coarse_calls, 'single-stage run entered coarse lambda'
         saved = reference.load_scf_reference(checkpoint, mol)
         np.testing.assert_array_equal(actual.mo_energy, saved['canonical']['mo_energy'])
         np.testing.assert_array_equal(saved['fock'], finished_references[-1]['fock'])
@@ -150,9 +185,9 @@ def test_fresh_benchmark_reuses_native_scf_with_orbital_response(tmp_path, monke
 
         def warm(current):
             mf = scf.RHF(current).density_fit()
-            if backend == 'sgx':
+            if is_sgx:
                 from pyscfad.sgx import sgx_fit
-                mf = sgx_fit(mf, grid_level=1)
+                mf = sgx_fit(mf, grid_level=grid_level, grid_sequence=grid_sequence)
                 mf._sgx_backend.skip_coarse_scf = True
             elif backend == 'df-ooc':
                 mf.with_df.incore = False
@@ -170,6 +205,44 @@ def test_fresh_benchmark_reuses_native_scf_with_orbital_response(tmp_path, monke
 
     monkeypatch.setattr(ccsd, 'value_and_grad', check_before_fragments)
     with (config_update('pyscfad_moleintor_opt', True),
-          config_update('pyscfad_scf_df_precond', False),
-          pytest.raises(ReachedFragments)):
-        module.main()
+          config_update('pyscfad_scf_df_precond', False)):
+        coarse_file = checkpoint / '.scf-stages/records/scf-coarse-converged/state.h5'
+        if resume_fine and two_stage:
+            def stop_after_coarse(stage, key, path):
+                if stage == 'scf-coarse-converged':
+                    raise Interrupted('coarse checkpoint committed')
+
+            monkeypatch.setattr(storage, '_CHECKPOINT_EVENT_HOOK', stop_after_coarse)
+            with pytest.raises(Interrupted, match='coarse checkpoint'):
+                module.main()
+            original_bytes = coarse_file.read_bytes()
+            assert not (checkpoint / '.scf-reference.h5').exists()
+            monkeypatch.setattr(storage, '_CHECKPOINT_EVENT_HOOK', None)
+            monkeypatch.setattr(sys, 'argv', sys.argv + ['--resume'])
+        if resume_fine:
+            interruption['stage'] = 'fine'
+            with pytest.raises(Interrupted, match='fine SCF iteration'):
+                module.main()
+            if two_stage:
+                assert coarse_file.read_bytes() == original_bytes
+            else:
+                assert not coarse_file.exists()
+                monkeypatch.setattr(sys, 'argv', sys.argv + ['--resume'])
+            fine_file = checkpoint / '.scf-stages/records/scf-fine-iterate/state.h5'
+            handle, payload, reader = storage._read_hdf5(fine_file)
+            try:
+                saved_fine = storage._decode_value(payload['scalars'], reader)
+            finally:
+                handle.close()
+            assert saved_fine['cycle'] == 1
+            assert not saved_fine['final']
+            # Ensure the next run uses the new fine density, not the earlier
+            # coarse seed that happened to start this iteration.
+            assert not np.allclose(saved_fine['density'], fine_starts[-1], atol=1e-9, rtol=0)
+            resume_density.append(saved_fine['density'])
+            interruption['stage'] = None
+        with pytest.raises(ReachedFragments):
+            module.main()
+        if resume_fine and two_stage:
+            assert len(coarse_runs) == 1
+            assert coarse_file.read_bytes() == original_bytes

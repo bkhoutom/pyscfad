@@ -47,6 +47,9 @@ def main():
     parser.add_argument('--scf-jk', choices=('df', 'dfj-sgx'), default='dfj-sgx',
                         help='SCF and response J/K backend; dfj-sgx (default) avoids global DF factors')
     parser.add_argument('--sgx-grid-level', type=int, choices=range(8), default=2)
+    parser.add_argument('--sgx-grid-sequence', action=argparse.BooleanOptionalAction, default=True,
+                        help='use coarse-to-fine SGX SCF and lambda solves (default); '
+                             '--no-sgx-grid-sequence uses only the requested grid')
     parser.add_argument('--sgx-fit-overlap', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--sgx-integral-backend', choices=('auto', 'generated', 'libcint'),
                         default=_SGX_DEFAULTS['integral_backend'])
@@ -202,6 +205,7 @@ def main():
                 ('matrix_kind', args.matrix_kind, 'W'),
                 ('scf_jk', args.scf_jk, 'df'),
                 ('sgx_grid_level', args.sgx_grid_level, 2),
+                ('sgx_grid_sequence', args.sgx_grid_sequence, True),
                 ('sgx_fit_overlap', args.sgx_fit_overlap, True),
                 ('lis_eigenspace', 'domain', 'global'),
                 ('lis_space', 'domain', 'global'),
@@ -277,6 +281,7 @@ def main():
     saved_scf = saved_selection = None
     boys_options = dict(init_guess="atomic", conv_tol=1e-10,
                         gmres_options=dict(restart=120, maxiter=100))
+    resume_scf_stages = args.resume
     if args.resume:
         from pyscfad.dlno_stc._ccsd_restart_reference import prepare_resume, load_scf_reference
         args.resume = prepare_resume(args.checkpoint_dir, True)
@@ -303,6 +308,7 @@ def main():
         from pyscfad.sgx import sgx_fit
         ref = sgx_fit(pscf.RHF(refmol), auxbasis=auxbasis,
                       grid_level=args.sgx_grid_level, fit_ovlp=args.sgx_fit_overlap,
+                      grid_sequence=args.sgx_grid_sequence,
                       df_memory_mb=args.df_memory_mb, **sgx_options)
         report(f'Integral-direct DF-J / SGX-K (grid {args.sgx_grid_level}); no global SCF DF factors')
     cderi_path = (output / "scf_cderi.h5"
@@ -343,7 +349,9 @@ def main():
 
         ref.post_kernel = capture_reference
         try:
-            ref.kernel()
+            from pyscfad.dlno_stc._ccsd_restart_reference import scf_stage_checkpoint
+            with scf_stage_checkpoint(args.checkpoint_dir, ref, resume=resume_scf_stages):
+                ref.kernel()
         finally:
             ref.post_kernel = post_kernel
         if not ref.converged:
@@ -374,6 +382,7 @@ def main():
         if args.scf_jk == 'dfj-sgx':
             mf = sgx_fit(mf, auxbasis=auxbasis, grid_level=args.sgx_grid_level,
                          fit_ovlp=args.sgx_fit_overlap, df_memory_mb=args.df_memory_mb,
+                         grid_sequence=args.sgx_grid_sequence,
                          **sgx_options)
         else:
             mf.with_df.max_memory = args.df_memory_mb
@@ -511,6 +520,7 @@ def main():
                         mkl_dynamic=os.environ.get('MKL_DYNAMIC'),
                         shared_df_cache_mode=args.fragment_df_mode,
                         scf_jk=args.scf_jk, sgx_grid_level=args.sgx_grid_level,
+                        sgx_grid_sequence=args.sgx_grid_sequence,
                         sgx_fit_overlap=args.sgx_fit_overlap,
                         global_scf_df_factors=args.scf_jk == 'df',
                         scf_response_solver=("eager_gmres" if cderi_path is not None
@@ -615,6 +625,7 @@ def main():
                       threads=args.threads,
                       scf_df_precond=args.scf_df_precond,
                       scf_jk=args.scf_jk, sgx_grid_level=args.sgx_grid_level,
+                      sgx_grid_sequence=args.sgx_grid_sequence,
                       sgx_fit_overlap=args.sgx_fit_overlap,
                       df_storage=args.df_storage, df_memory_mb=args.df_memory_mb,
                       df_builder=args.df_builder,

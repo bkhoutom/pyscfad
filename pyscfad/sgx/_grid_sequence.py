@@ -3,6 +3,7 @@ from contextvars import ContextVar
 
 import numpy as np
 from pyscf import lib
+from pyscfad.scf._iteration_checkpoint import NativeSCFCheckpoint
 
 _response_backend = ContextVar('sgx_response_grid_backend', default=None)
 
@@ -87,17 +88,24 @@ def converge_coarse_lambda(backend, matvec, b, *, tol, atol, M, restart, maxiter
         _response_backend.reset(token)
 
 
-class NativeGridSequence:
+class NativeGridSequence(NativeSCFCheckpoint):
     """Apply the same converged stages to the native PySCF reference."""
-    _keys = {'_sgx_grid_sequence', '_sgx_coarse_conv_factor'}
+    _keys = NativeSCFCheckpoint._keys | {'_sgx_grid_sequence', '_sgx_coarse_conv_factor'}
 
     def scf(self, dm0=None, **kwargs):
         from .sgx import _configure
         obj = self.with_df
         if not self._sgx_grid_sequence or obj.grids_level_f == 0 or self.max_cycle <= 0:
             return super().scf(dm0=dm0, **kwargs)
+        checkpoint = getattr(self, '_scf_stage_checkpoint', None)
+        dm = self._saved_density('scf-fine-iterate', 'fine')
+        if dm is None:
+            dm = self._saved_density('scf-coarse-converged', 'coarse')
+        if dm is not None:
+            return self._checkpointed_scf(dm, **kwargs)
         coarse = self.copy()
         coarse._sgx_grid_sequence = False
+        coarse._scf_stage_checkpoint = None
         factor = self._sgx_coarse_conv_factor
         coarse.conv_tol = self.conv_tol * factor
         grad_tol = self.conv_tol_grad
@@ -116,13 +124,10 @@ class NativeGridSequence:
         coarse.kernel(dm0=dm0, **kwargs)
         if not coarse.converged:
             raise RuntimeError(f'SGX coarse-grid SCF did not converge on grid {obj.grids_level_f - 1}')
+        dm = coarse.make_rdm1()
+        if checkpoint is not None:
+            checkpoint.save_record('scf-coarse-converged',
+                                   scalars=dict(schema=1, density=dm))
         lib.logger.info(self, 'SGX coarse SCF converged; restarting on final grid %d with fresh DIIS',
                         obj.grids_level_f)
-        diis = self.diis
-        try:
-            # Even a caller-supplied DIIS instance must not carry history
-            # into the restarted final stage.
-            self.diis = bool(diis)
-            return super().scf(dm0=coarse.make_rdm1(), **kwargs)
-        finally:
-            self.diis = diis
+        return self._checkpointed_scf(dm, **kwargs)

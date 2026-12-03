@@ -46,11 +46,14 @@ def _matvec_to_scipy(matvec, b):
 
 def gmres(A_or_matvec, b, x0=None, *,
           tol=1e-05, atol=None, restart=None, maxiter=None, M=None,
-          callback=None, callback_type=None, warm_start=None, log=None):
+          callback=None, callback_type=None, warm_start=None, log=None,
+          iterate_callback=None):
     if warm_start is not None and x0 is None:
         x0 = warm_start(A_or_matvec, b, tol=tol, atol=atol, M=M,
                         restart=restart, maxiter=maxiter)
     if _has_tracer(A_or_matvec, b, x0):
+        if iterate_callback is not None:
+            raise NotImplementedError('inner GMRES iterate callbacks require eager execution')
         del callback, callback_type
         if atol is None:
             atol = 0.0
@@ -68,8 +71,8 @@ def gmres(A_or_matvec, b, x0=None, *,
     else:
         A = numpy.array(ops.to_numpy(A_or_matvec))
 
-    # Preserve iterate callbacks used by checkpoints. SciPy invokes these
-    # after each restart block's true-residual matvec, so subtract those
+    # Preserve caller callbacks. GMRES invokes 'x' callbacks after each
+    # restart block's true-residual matvec, so subtract those
     # checks and the optional initial residual to count Krylov steps exactly.
     # Observing existing calls adds no operator or residual evaluations.
     counts = dict(matvecs=0, iterations=0, restart_cycles=0)
@@ -99,8 +102,15 @@ def gmres(A_or_matvec, b, x0=None, *,
     dtype = numpy.result_type(*[d if numpy.dtype(d).char in 'fdFD' else numpy.float64
                                 for d in (A.dtype, b.dtype)])
     with (fixed_threads(),
-          _solver_memory.reserve_gmres(b.size, dtype, restart, M is not None)):
-        if scipy.__version__ < '1.12':
+          _solver_memory.reserve_gmres(b.size, dtype, restart, M is not None,
+                                       extra_vectors=3 if iterate_callback is not None else 0)):
+        if iterate_callback is not None:
+            from ._gmres_iterates import gmres_with_iterates
+            u, info = gmres_with_iterates(A, b.ravel(), x0=x0, rtol=tol, atol=atol,
+                                         restart=restart, maxiter=maxiter, M=M,
+                                         callback=callback, callback_type=callback_type,
+                                         iterate_callback=iterate_callback)
+        elif scipy.__version__ < '1.12':
             u, info = scipy_gmres(A, b.ravel(), x0=x0, tol=tol, atol=atol,
                                   restart=restart, maxiter=maxiter, M=M,
                                   callback=callback, callback_type=callback_type)

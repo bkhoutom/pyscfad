@@ -23,23 +23,30 @@ def solver(**kwargs):
             tol=1e-10, atol=1e-12, restart=2, maxiter=200, **kwargs))
 
 
-def test_interrupted_gmres_uses_latest_iterate_as_x0(tmp_path, monkeypatch):
+@pytest.mark.parametrize('stop_inner', [1, 3, 5])
+def test_interrupted_gmres_uses_latest_iterate_as_x0(tmp_path, monkeypatch, stop_inner):
     from pyscfad._src.scipy.sparse import linalg
     matrix = np.diag(np.linspace(1., 4., 9))
     rhs = np.arange(1., 10.)
     matvec = lambda x: matrix @ x
     obj = manager(tmp_path)
+    written = []
     def interrupt(stage, key, path):
         if stage == 'scf-lambda-iterate':
-            raise Interrupted('after durable iterate')
+            written.append(stage)
+            if len(written) == stop_inner:
+                raise Interrupted('after durable iterate')
     monkeypatch.setattr(storage, '_CHECKPOINT_EVENT_HOOK', interrupt)
     with checkpoint.scope(obj):
         active = checkpoint.session(solver())
         guess, done = active.prepare(matvec, rhs, {})
         assert guess is None and not done
         with pytest.raises(Interrupted):
-            active.solve(matvec, rhs, guess)
-    latest = obj.load_record('scf-lambda-iterate').scalars['lambda']
+            active.solve(matvec, rhs, guess, restart=6)
+    saved = obj.load_record('scf-lambda-iterate').scalars
+    latest = saved['lambda']
+    assert saved['iterations'] == stop_inner
+    assert saved['cycles'] == 0  # Interrupted before completing the first block.
     assert np.linalg.norm(matvec(latest) - rhs) < np.linalg.norm(rhs)
     assert obj.load_record('scf-lambda-converged') is None
     obj.close()
@@ -54,10 +61,39 @@ def test_interrupted_gmres_uses_latest_iterate_as_x0(tmp_path, monkeypatch):
         active = checkpoint.session(solver())
         guess, done = active.prepare(matvec, rhs, {})
         assert not done
-        answer = active.solve(matvec, rhs, guess)
+        answer = active.solve(matvec, rhs, guess, restart=6)
     np.testing.assert_array_equal(seen[0], latest)
     np.testing.assert_allclose(answer, np.linalg.solve(matrix, rhs), atol=1e-9)
     assert obj.load_record('scf-lambda-converged').scalars['residual_norm'] < 1e-8
+    obj.close()
+
+
+def test_legacy_block_checkpoint_continues_with_inner_saves(tmp_path, monkeypatch):
+    obj = manager(tmp_path)
+    rhs = np.ones((2, 2))
+    matvec = lambda x: np.arange(1., 5.).reshape(rhs.shape) * x
+    old_guess = np.full(rhs.shape, .1)
+    # Prior records contain no inner iteration count. Their lambda is still
+    # a valid initial guess, including when the root is a density matrix.
+    obj.save_record('scf-lambda-iterate', scalars=dict(
+        schema=1, **{'lambda': old_guess}, rhs=rhs, cycles=2))
+    obj.close()
+    obj = manager(tmp_path, resume=True)
+    active = checkpoint.LambdaCheckpoint(obj, solver())
+    guess, done = active.prepare(matvec, rhs, {})
+    np.testing.assert_array_equal(guess, old_guess)
+    assert not done and active.cycles == 2 and active.iterations == 0
+
+    def interrupt(stage, key, path):
+        if stage == 'scf-lambda-iterate':
+            raise Interrupted('first new inner step')
+    monkeypatch.setattr(storage, '_CHECKPOINT_EVENT_HOOK', interrupt)
+    with pytest.raises(Interrupted):
+        active.solve(matvec, rhs, guess)
+    saved = obj.load_record('scf-lambda-iterate').scalars
+    assert saved['lambda'].shape == rhs.shape
+    assert saved['iterations'] == 1 and saved['cycles'] == 2
+    assert np.linalg.norm(matvec(saved['lambda']) - rhs) < np.linalg.norm(matvec(guess) - rhs)
     obj.close()
 
 

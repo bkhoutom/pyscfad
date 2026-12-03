@@ -108,6 +108,9 @@ class NativeGridSequence:
                                    obj.fit_ovlp, obj._response_workspace_bytes / 1e6,
                                    obj._integral_backend, obj._sgx_accuracy)
         coarse.chkfile = None
+        # This stage only supplies a guess; keep the final-grid confirmation
+        # on self, but avoid an extra coarse-grid Fock build after convergence.
+        coarse.conv_check = False
         coarse.diis = bool(self.diis)
         lib.logger.info(self, 'SGX SCF converging on coarse grid %d', obj.grids_level_f - 1)
         coarse.kernel(dm0=dm0, **kwargs)

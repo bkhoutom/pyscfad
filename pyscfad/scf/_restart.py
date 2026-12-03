@@ -1,4 +1,5 @@
 """Reconstruct implicit RHF response at an already converged reference."""
+from functools import partial
 import numpy
 
 from pyscf.scf import hf as pyscf_hf
@@ -94,6 +95,9 @@ def restore_scf(mf, canonical, *, fock=None):
         from pyscfad.tools.linear_solver import eager_gmres
         with eager_gmres():
             solver = hf.gen_gmres(log=hf.logger.new_logger(mf))
+        if backend.grid_sequence and backend.grid_level > 0:
+            from pyscfad.sgx._grid_sequence import converge_coarse_lambda
+            solver = partial(solver, warm_start=partial(converge_coarse_lambda, backend))
     else:
         solver = hf.gen_gmres(log=hf.logger.new_logger(mf))
     from pyscfad.tools._response_checkpoint import tag_solver

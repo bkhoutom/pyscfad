@@ -1,13 +1,14 @@
 """Resumable smooth LNO(D/W)-CCSD(T) energy/force benchmark.
 
 The serial queue runs one realization per process with deterministic domain/LIS
-selection. Fresh calculations share one differentiable SCF between selection
-and production, after an independent reference SCF. Each result is written
-immediately after completion. Checkpoint restarts restore the converged SCF
-and rebuild implicit response without repeating either SCF solve.
+selection. Fresh calculations solve the reference SCF once, then attach its
+implicit response for selection and production without a second SCF solve.
+Each result is written immediately after completion. Checkpoint restarts
+restore the converged SCF and rebuild implicit response without an SCF solve.
 """
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict
 import faulthandler
 import gc
@@ -41,7 +42,7 @@ def _sgx_tolerance(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--verbose', type=int, choices=range(10), default=5,
-                        help='PySCF verbosity for reference and differentiable SCF; '
+                        help='PySCF verbosity for reference SCF and response setup; '
                              'default 5 records iterations and cycle timings')
     parser.add_argument('--scf-jk', choices=('df', 'dfj-sgx'), default='dfj-sgx',
                         help='SCF and response J/K backend; dfj-sgx (default) avoids global DF factors')
@@ -330,7 +331,29 @@ def main():
     ref.conv_tol, ref.conv_tol_grad = 1e-9, 1e-6
     stage_start = time.perf_counter()
     if saved_scf is None:
-        ref.kernel()
+        reference_data = {}
+        post_kernel = ref.post_kernel
+
+        def capture_reference(envs):
+            post_kernel(envs)
+            # The hook also reaches the copied coarse-grid SCF. Capture only
+            # the final reference, after its extra convergence-check cycle.
+            if envs['mf'] is ref:
+                reference_data['fock'] = np.array(envs['fock'], copy=True)
+
+        ref.post_kernel = capture_reference
+        try:
+            ref.kernel()
+        finally:
+            ref.post_kernel = post_kernel
+        if not ref.converged:
+            raise RuntimeError("reference RHF failed")
+        # The final cycle already built the physical Fock for the returned
+        # density. Reuse it without another J/K evaluation. These values acquire
+        # derivatives through restore_scf inside build_mf.
+        reference_canonical = {name: np.array(getattr(ref, name), copy=True)
+                               for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')}
+        reference_fock = reference_data['fock']
         reference_scf_seconds = time.perf_counter() - stage_start
     else:
         for name, value in saved_scf['canonical'].items():
@@ -339,12 +362,12 @@ def main():
         reference_scf_seconds = 0.0
     if not ref.converged:
         raise RuntimeError("reference RHF failed")
-    dm0 = np.asarray(ref.make_rdm1())
     if args.scf_jk == 'dfj-sgx':
         # The remaining reference checks use only e_tot. Release its separate
         # metric/grid caches before allocating the differentiable SCF backend.
         ref.with_df.reset()
     report(f"Reference SCF complete in {reference_scf_seconds:.1f} s")
+    report('Attaching implicit SCF response to converged reference; no second SCF solve')
 
     def build_mf(current):
         mf = scf.RHF(current).density_fit(auxbasis=auxbasis)
@@ -365,20 +388,14 @@ def main():
             mf.with_df.max_memory = args.df_memory_mb
             mf.with_df.attach_outcore_cderi(str(cderi_path))
         mf.conv_tol, mf.conv_tol_grad, mf.chkfile = 1e-9, 1e-6, None
-        if saved_scf is not None:
-            from pyscfad.dlno_stc._ccsd_restart_reference import restore_scf_reference
-            if cderi_path is not None:
-                with eager_gmres():
-                    restore_scf_reference(mf, saved_scf)
-            else:
+        # Disk-backed response matvecs must use the eager GMRES solver.
+        with eager_gmres() if cderi_path is not None else nullcontext():
+            if saved_scf is not None:
+                from pyscfad.dlno_stc._ccsd_restart_reference import restore_scf_reference
                 restore_scf_reference(mf, saved_scf)
-        elif cderi_path is not None:
-            # The SCF response operator reads disk blocks. Construct its
-            # GMRES solver outside JIT, preserving the existing tolerances.
-            with eager_gmres():
-                mf.kernel(dm0=dm0)
-        else:
-            mf.kernel(dm0=dm0)
+            else:
+                from pyscfad.scf._restart import restore_scf
+                restore_scf(mf, reference_canonical, fock=reference_fock)
         if not mf.converged:
             raise RuntimeError("differentiable RHF failed")
         if saved_scf is None and args.checkpoint_dir is not None:
@@ -506,6 +523,7 @@ def main():
                         df_setup_seconds=df_setup_seconds,
                         reference_scf_seconds=reference_scf_seconds,
                         reference_scf_mode=reference_scf_mode,
+                        scf_response_source='converged_reference',
                         initial_ad_scf_seconds=initial_ad_scf_seconds,
                         selection_in_production=production_started is not None,
                         selection_source=('checkpoint' if saved_selection is not None else 'constructed'),

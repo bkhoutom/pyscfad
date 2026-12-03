@@ -452,7 +452,7 @@ def _validate_fock(fock, mol):
 
 
 def save_early_scf_reference(checkpoint_dir, mf, *, reference_energy=None, fock=None):
-    """Atomically save successful warm SCF before any domain selection.
+    """Atomically save a converged differentiable reference before domain selection.
 
     Called with a detached host reference. The hidden file is independent of
     the later CC manifest and survives incomplete-initialization recovery.

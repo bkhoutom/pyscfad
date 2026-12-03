@@ -106,6 +106,44 @@ def test_failed_coarse_scf_does_not_start_final_iterations(native):
     assert mf.max_cycle == 1
 
 
+def test_converged_reference_bypasses_coarse_scf_keeps_lambda(monkeypatch):
+    mol = molecule()
+    reference = build(mol, 2, False, native=True)
+    reference.kernel()
+    assert reference.converged
+    dm0 = np.asarray(reference.make_rdm1())
+    seed = np.random.default_rng(73).normal(size=dm0.shape)
+    forward_grids, response_grids = [], []
+    original_jk = _sgx_grad.SGX.get_jk
+    original_response = _sgx_grad.density_response
+
+    def record_jk(obj, *args, **kwargs):
+        forward_grids.append(obj.grids.level)
+        return original_jk(obj, *args, **kwargs)
+
+    def record_response(obj, *args, **kwargs):
+        response_grids.append(obj.grids.level)
+        return original_response(obj, *args, **kwargs)
+
+    def objective(m, sequence):
+        mf = build(m, 2, sequence)
+        mf._sgx_backend.skip_coarse_scf = True
+        mf.kernel(dm0=dm0)
+        assert mf.converged and mf.conv_check
+        return mf.e_tot + .03 * jnp.sum(seed * mf.make_rdm1()), mf.e_tot
+
+    with config_update('pyscfad_scf_implicit_diff', True):
+        (value_ref, _), grad_ref = jax.value_and_grad(objective, has_aux=True)(mol, False)
+        monkeypatch.setattr(_sgx_grad.SGX, 'get_jk', record_jk)
+        monkeypatch.setattr(_sgx_grad, 'density_response', record_response)
+        (value, energy), grad = jax.value_and_grad(objective, has_aux=True)(mol, True)
+    assert forward_grids and set(forward_grids) == {2}
+    assert 1 in response_grids and response_grids[-1] == 2
+    np.testing.assert_allclose(energy, reference.e_tot, atol=2e-10, rtol=0)
+    np.testing.assert_allclose(value, value_ref, atol=2e-9, rtol=0)
+    np.testing.assert_allclose(grad.coords, grad_ref.coords, atol=2e-7, rtol=0)
+
+
 @pytest.mark.parametrize('invalid', [-1, 1.5, 3])
 def test_invalid_sequence(invalid):
     with pytest.raises(TypeError, match='grid_sequence'):

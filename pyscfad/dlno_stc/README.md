@@ -804,7 +804,18 @@ the `cc-reference` format and the SCF-restoration/interruption-recovery behavior
 described below. Checkpoints written in the separate `cc-scf-reference` branch
 format require a new checkpoint directory; this merge does not convert them.
 
-The `benchmark_lno_w_triples.py` runner restores the saved converged SCF on
+Fresh `benchmark_lno_w_triples.py` runs solve the native reference SCF once,
+retain its converged orbitals, energies, occupations and physical AO Fock,
+and attach implicit response to those values for selection and production.
+There is no second warm SCF solve or additional reference Fock build: the
+final SCF cycle's physical Fock is retained through its post-kernel hook.
+Integral/response setup and the later lambda and geometry contractions still
+run. SGX retains its coarse-grid lambda warm start
+and final-grid response solve. This applies to in-memory DF, disk-backed DF,
+and DF-J/SGX-K, with or without a checkpoint directory. Output records
+`scf_response_source="converged_reference"`.
+
+The runner restores the saved converged SCF on
 `--resume`, bypassing both cold and warm SCF iterations. It rebuilds integrals
 and the implicit SCF response at the saved density, preserving the original
 orbital gauge and its derivatives. The AO Fock is read from `common.fock`
@@ -846,7 +857,7 @@ pass its result as `static` to avoid rebuilding inside that callback.
 If only the early SCF checkpoint exists, no domain choices have been committed
 yet, so selection runs once before correlation can resume.
 
-Immediately after a successful warm SCF, the runner atomically saves
+Immediately after attaching response to the fresh reference, the runner atomically saves
 `.scf-reference.h5` in the checkpoint directory. This independent reference
 survives interruptions during domain selection or CC checkpoint initialization.
 Once the CC checkpoint is complete, its `records/cc-reference/state.h5` is the

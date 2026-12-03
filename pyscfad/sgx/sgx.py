@@ -243,6 +243,9 @@ class _Backend:
         self.integral_backend = integral_backend
         self.accuracy = copy.deepcopy(accuracy)
         self.grid_sequence = False
+        # A caller with a converged final-grid reference can bypass only the
+        # forward coarse solve, retaining the coarse lambda warm start.
+        self.skip_coarse_scf = False
         self.coarse_conv_factor = 100.
         self._key = self._native = None
         self._primal_cache = []

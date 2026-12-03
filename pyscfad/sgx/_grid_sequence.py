@@ -36,7 +36,7 @@ def converge_coarse_scf(dm, mf, s1e, h1e, *, conv_tol, conv_tol_grad,
                         callback, log, cput1):
     from pyscfad.scf.hf import _scf
     backend = getattr(mf, '_sgx_backend', None)
-    if (backend is None or not backend.grid_sequence or
+    if (backend is None or not backend.grid_sequence or backend.skip_coarse_scf or
             backend.grid_level == 0 or mf.max_cycle <= 0):
         return dm, False
     coarse = mf.copy()

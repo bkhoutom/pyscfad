@@ -4,6 +4,7 @@ Discrete domains and LIS ranks are fixed. D, W or V chooses each LIS in its
 STC frame. The solver uses normalized domain projections of the original
 physical Boys targets.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import gc
 import os
@@ -378,6 +379,57 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
         baseline_kind=baseline_kind)
 
 
+def materialize_static_selections(mf, static, *, baseline_controls=None, matrix_controls=None,
+                                  mp2_aux_svd_tol=1e-3, correlation_auxbasis=None,
+                                  merge_identical=True):
+    """Resolve reference ED/LIS labels, smooth anchors and quadratures for replay.
+
+    Use a converged reference MF and the same controls, ED auxiliary compression
+    and correlation fit as the subsequent energy or gradient calls. This builds
+    the selection matrices and available fragment MP2 proxies without solving
+    CCSD or (T). Displaced calculations rebuild the continuous orbitals from
+    the reference labels. A completed selection is returned unchanged.
+    """
+    baseline, matrix = _validate_run(static, baseline_controls, matrix_controls)
+    if any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(mf)):
+        raise TypeError('STC CC selection materialization requires a concrete reference MF')
+    correlation_auxbasis = selection_auxbasis(mf, correlation_auxbasis)
+    validate_selection_basis(mf, static, correlation_auxbasis)
+    domains = static.mp2_static
+    if static.selection_options is None and not domains.ed_selection_pending:
+        return static
+    state = driver._initialize(mf, domains, baseline, with_grad=False,
+                               mp2_aux_svd_tol=mp2_aux_svd_tol,
+                               **basis_kwargs(correlation_auxbasis))
+    if static.selection_options is None:
+        from ._ed_selection import materialize_domain_selections
+        domains = materialize_domain_selections(mf, domains, common=state['common'])
+        return replace(static, lis_static=replace(static.lis_static, mp2_static=domains))
+
+    options = static.selection_options
+    energies = [None] * len(static.fragments)
+    for group in build_domain_groups(domains, merge_identical=merge_identical):
+        with _group_df_scope(state, static, group, with_grad=False) as shared:
+            static, (_, host, _, frame) = _prepare_cc_group(
+                state, static, group, baseline, with_grad=False)
+            fragments = _group_cc_fragments(static, group)
+            batch = _orbital_matrix_batch(static, fragments, frame, host, matrix, with_grad=False)
+            for slot, (index, targets) in enumerate(fragments):
+                forward = batch.forwards[slot] if batch is not None else None
+                forward, _ = _fragment_matrix_forward(
+                    state, static, frame, host, index, targets, matrix,
+                    with_grad=False, forward=forward)
+                if 'energy' in forward:
+                    energies[index] = float(forward['energy'])
+                chosen = _select_current_fragment(state, static, index, group, frame, forward)
+                static = replace(chosen, selection_options=options)
+                del forward
+            shared.finish()
+        del batch, host, frame
+    energies = tuple(energies) if all(energy is not None for energy in energies) else None
+    return replace(static, selection_options=None, mp2_fragment_energies=energies)
+
+
 def load_static_selections(checkpoint_dir, mol, *, domain_options=None,
                            selection_options=None):
     """Load saved Boys/domain/LIS choices without constructing new selections.
@@ -673,12 +725,25 @@ def _solve_fragment(mf, common, static, fragment_index, matrices, group, *,
     return values, diagnostics
 
 
+@contextmanager
+def _group_df_scope(state, static, group, *, with_grad):
+    from pyscfad.lno import _df_shared
+    representative = static.mp2_static.fragments[group.representative_index]
+    with _df_shared.reverse_scope(
+            state['mf'], representative.extended_atoms, with_grad=with_grad,
+            aux_atoms=representative.pao_center_atoms,
+            **basis_kwargs(state.get('correlation_auxbasis'))) as shared:
+        if state.get('common') is not None:
+            from ._df_inputs import configure_cache
+            configure_cache(shared)
+        yield shared
+
+
 def _run_group(state, static, group, baseline_controls, matrix_controls, *,
                with_grad, verbose_imp, ccsd_t, triples_controls=None,
                vvvv_direct=False,
                cc_solver='deterministic', stc_cc_controls=None, lis_aux_svd_tol=None):
     """Optionally join all local DF producer responses for this domain."""
-    from pyscfad.lno import _df_shared
     options = dict(with_grad=with_grad, verbose_imp=verbose_imp, ccsd_t=ccsd_t,
                    triples_controls=triples_controls,
                    vvvv_direct=vvvv_direct,
@@ -691,14 +756,7 @@ def _run_group(state, static, group, baseline_controls, matrix_controls, *,
     if not hasattr(state['mf'], 'mol') or with_grad and replica_precision:
         return _run_group_responses(state, static, group, baseline_controls,
                                     matrix_controls, **options)
-    atoms = static.mp2_static.fragments[group.representative_index].extended_atoms
-    with _df_shared.reverse_scope(
-            state['mf'], atoms, with_grad=with_grad,
-            aux_atoms=static.mp2_static.fragments[group.representative_index].pao_center_atoms,
-            **basis_kwargs(state.get('correlation_auxbasis'))) as shared:
-        if state.get('common') is not None:
-            from ._df_inputs import configure_cache
-            configure_cache(shared)
+    with _group_df_scope(state, static, group, with_grad=with_grad) as shared:
         records = _run_group_responses(state, static, group, baseline_controls,
                                        matrix_controls, **options)
         with resource_profile.section('stc.cc.shared_df_integral_pullback',
@@ -709,6 +767,56 @@ def _run_group(state, static, group, baseline_controls, matrix_controls, *,
                 jax.block_until_ready(state['mf_bar'].mol.coords)
         driver.lib.logger.info(state['mf'], 'Shared local DF reverse: %s', shared.receipt)
     return records
+
+
+def _prepare_cc_group(state, static, group, baseline_controls, *, with_grad):
+    with resource_profile.section('stc.cc.prepare'):
+        prepared = driver._prepare(
+            state, static.mp2_static, group, baseline_controls, with_grad, return_frame=True)
+    domains = state.pop('_prepared_domain_static', static.mp2_static)
+    if domains is not static.mp2_static:
+        static = replace(static, lis_static=replace(static.lis_static, mp2_static=domains))
+    return static, prepared
+
+
+def _orbital_matrix_batch(static, fragments, frame, host, matrix_controls, *, with_grad):
+    lis = getattr(static, 'lis_static', None)
+    if (getattr(static.mp2_static, 'boys_grouping', None) != 'atom_singleton'
+            or getattr(lis, 'sequential_virtual', False) or not fragments):
+        return None
+    if with_grad:
+        from pyscfad.lno._df_shared import accumulate_in_basis
+        accumulate_in_basis(numpy.concatenate((numpy.asarray(frame.occupied_coeff),
+                                               numpy.asarray(frame.virtual_coeff)), axis=1))
+    if getattr(lis, 'matrix_kind', 'W') == 'W':
+        with resource_profile.section('stc.cc.orbital_matrix_forward'):
+            return backend.solve_orbital_matrices(host, fragments, matrix_controls)
+    return None
+
+
+def _fragment_matrix_forward(state, static, frame, host, index, targets, matrix_controls, *,
+                             with_grad, forward):
+    lis = getattr(static, 'lis_static', None)
+    sequential = getattr(lis, 'sequential_virtual', False)
+    matrix_kind = getattr(lis, 'matrix_kind', 'W')
+    with resource_profile.section('stc.cc.matrix_forward', frag=index+1):
+        if forward is None:
+            solver = backend.begin_sequential_matrices if sequential else backend.solve_matrices
+            options = {'matrix_kind': matrix_kind} if matrix_kind != 'W' else {}
+            forward = solver(host, {'fragment_id': index, 'target_indices': targets},
+                             matrix_controls, **options)
+    rotation_tape = None
+    if sequential:
+        from .lis import occupied_selection_rotation
+        with resource_profile.section('stc.cc.sequential_virtual', frag=index+1):
+            rotation = occupied_selection_rotation(
+                state['mf'], static.mp2_static, index, frame, forward['occupied'],
+                common=state['common'], threshold=_fragment_lis_cutoffs(static, index)[0],
+                selection=static.fragments[index], with_grad=with_grad)
+            if with_grad:
+                rotation, rotation_tape = rotation
+            forward['virtual'] = backend.finish_sequential_virtual(forward, rotation)
+    return forward, rotation_tape
 
 
 def _run_group_responses(state, static, group, baseline_controls, matrix_controls, *,
@@ -730,47 +838,21 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
         raise NotImplementedError('sequential_virtual supports W and D matrices only')
     if sequential and matrix_controls.get('mode', 'deterministic') != 'deterministic':
         raise NotImplementedError('sequential_virtual requires deterministic matrix controls')
-    with resource_profile.section('stc.cc.prepare'):
-        inputs, host, prepare_pullback, frame = driver._prepare(
-            state, static.mp2_static, group, baseline_controls, with_grad,
-            return_frame=True)
-    domains = state.pop('_prepared_domain_static', static.mp2_static)
-    if domains is not static.mp2_static:
-        static = replace(static, lis_static=replace(static.lis_static, mp2_static=domains))
+    static, (inputs, host, prepare_pullback, frame) = _prepare_cc_group(
+        state, static, group, baseline_controls, with_grad=with_grad)
     frame_coeff = (frame.occupied_coeff, frame.virtual_coeff)
     frame_bars = tuple(np.zeros_like(coeff) for coeff in frame_coeff) if with_grad else None
     input_bars = None
     records = []
     fragments = _group_cc_fragments(static, group)
-    orbital_batch = None
+    orbital_batch = _orbital_matrix_batch(static, fragments, frame, host, matrix_controls,
+                                          with_grad=with_grad)
     orbital_bars = []
-    if getattr(domains, 'boys_grouping', None) == 'atom_singleton' and not sequential and fragments:
-        if with_grad:
-            from pyscfad.lno._df_shared import accumulate_in_basis
-            accumulate_in_basis(numpy.concatenate(tuple(numpy.asarray(c) for c in frame_coeff), axis=1))
-        if matrix_kind == 'W':
-            with resource_profile.section('stc.cc.orbital_matrix_forward'):
-                orbital_batch = backend.solve_orbital_matrices(host, fragments, matrix_controls)
     for slot, (index, targets) in enumerate(fragments):
-        with resource_profile.section('stc.cc.matrix_forward', frag=index+1):
-            matrix_solver = (backend.begin_sequential_matrices if sequential
-                             else backend.solve_matrices)
-            forward = (orbital_batch.forwards[slot] if orbital_batch is not None else
-                       matrix_solver(host, {'fragment_id': index, 'target_indices': targets},
-                                     matrix_controls,
-                                     **({'matrix_kind': matrix_kind} if matrix_kind != 'W' else {})))
-        if sequential:
-            from .lis import occupied_selection_rotation
-            with resource_profile.section('stc.cc.sequential_virtual', frag=index+1):
-                selected_rotation = occupied_selection_rotation(
-                    state['mf'], static.mp2_static, index, frame, forward['occupied'],
-                    common=state['common'], threshold=_fragment_lis_cutoffs(static, index)[0],
-                    selection=static.fragments[index], with_grad=with_grad)
-                if with_grad:
-                    rotation, rotation_tape = selected_rotation
-                else:
-                    rotation = selected_rotation
-                forward['virtual'] = backend.finish_sequential_virtual(forward, rotation)
+        forward = orbital_batch.forwards[slot] if orbital_batch is not None else None
+        forward, rotation_tape = _fragment_matrix_forward(
+            state, static, frame, host, index, targets, matrix_controls,
+            with_grad=with_grad, forward=forward)
         domain_baseline = getattr(static, 'baseline_kind', 'domain') == 'domain'
         if domain_baseline:
             state['energy'] = state['energy'] + forward['energy']
@@ -899,7 +981,7 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
                         state['common_bar'] = jax.tree.map(
                             driver._add_cotangent, state['common_bar'], common_bar)
                         frame_bars = (frame_bars[0] + coeff_bar, frame_bars[1])
-                        del rotation_tape, rotation_pullback, selected_rotation, common_bar, coeff_bar
+                        del rotation_tape, rotation_pullback, common_bar, coeff_bar
                     else:
                         bars = backend.pullback_matrices(
                             host, forward, energy_bar=float(domain_baseline), occupied_bar=matrix_bars['occupied'],

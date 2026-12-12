@@ -17,6 +17,7 @@ from pyscf.lib import logger
 from threadpoolctl import threadpool_limits
 from pyscfad.tools import resource_profile
 
+from ._convergence import convergence_required
 from . import _native_ccsd_lambda as response
 from . import _native_ccsd_eris as adjoint
 from . import _native_kernels
@@ -229,6 +230,7 @@ def forward(mycc, eris, t1, t2):
         t1 = guess1 if t1 is None else t1
         t2 = guess2 if t2 is None else t2
     options = settings(mycc)
+    strict = convergence_required()
     shapes = (jax.ShapeDtypeStruct((), np.bool_),
               jax.ShapeDtypeStruct((), t1.dtype),
               jax.ShapeDtypeStruct(t1.shape, t1.dtype),
@@ -242,12 +244,15 @@ def forward(mycc, eris, t1, t2):
             out = kernel(cc, host, np.asarray(arrays[-2]), np.asarray(arrays[-1]),
                               max_cycle=cc.max_cycle, tol=cc.conv_tol,
                               tolnormt=cc.conv_tol_normt, verbose=cc.verbose)
+            if strict and not out[0]:
+                raise RuntimeError(f'DF-CCSD amplitudes did not converge within {cc.max_cycle} cycles')
             return tuple(np.asarray(x) for x in out)
     return _call(run, shapes, *(getattr(eris, n) for n in ERI_NAMES), t1, t2)
 
 
 def backward(mycc, eris, t1, t2, bar_e, bar_t1, bar_t2):
     options = settings(mycc)
+    strict = convergence_required()
     shapes = tuple(jax.ShapeDtypeStruct(getattr(eris, n).shape,
                                       getattr(eris, n).dtype) for n in BAR_NAMES)
 
@@ -257,7 +262,9 @@ def backward(mycc, eris, t1, t2, bar_e, bar_t1, bar_t2):
             a, b, be, ba, bb = map(np.asarray, arrays[-5:])
             with resource_profile.section('ccsd_bwd.response_lambda',
                                           backend='numpy', nocc=a.shape[0], nvir=a.shape[1]):
-                _, vector = solve_response(cc, host, a, b, be, ba, bb)
+                converged, vector = solve_response(cc, host, a, b, be, ba, bb)
+            if strict and not converged:
+                raise RuntimeError(f'DF-CCSD lambda response did not converge within {cc.max_cycle} cycles')
             with resource_profile.section('ccsd_bwd.lagrangian_gradient',
                                           backend='numpy', nocc=a.shape[0], nvir=a.shape[1]):
                 return integral_cotangent(cc, host, a, b, be, vector)

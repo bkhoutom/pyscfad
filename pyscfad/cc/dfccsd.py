@@ -28,6 +28,7 @@ from pyscfad.ao2mo import _ao2mo
 from pyscfad.cc import ccsd, ccsd_lambda
 from pyscfad.lib import logger
 from pyscfad.tools import resource_profile
+from ._convergence import convergence_required
 
 _CCSD_OVVV_BLKSIZE = 32
 
@@ -52,7 +53,10 @@ class RCCSD(ccsd.CCSD):
 
     def ccsd(self, t1=None, t2=None, eris=None):
         if not config.dfccsd_custom_response:
-            return super().ccsd(t1=t1, t2=t2, eris=eris)
+            result = super().ccsd(t1=t1, t2=t2, eris=eris)
+            if convergence_required() and not self.converged:
+                raise RuntimeError(f'DF-CCSD amplitudes did not converge within {self.max_cycle} cycles')
+            return result
 
         assert self.mo_coeff is not None
         assert self.mo_occ is not None
@@ -402,7 +406,7 @@ def _init_amps_no_side_effect(mycc, eris):
 
 def _dfccsd_kernel_plain(mycc, eris, t1=None, t2=None):
     with config_update('pyscfad_ccsd_implicit_diff', False):
-        return ccsd.kernel(
+        result = ccsd.kernel(
             mycc,
             eris=eris,
             t1=t1,
@@ -412,6 +416,9 @@ def _dfccsd_kernel_plain(mycc, eris, t1=None, t2=None):
             tolnormt=mycc.conv_tol_normt,
             verbose=mycc.verbose,
         )
+    if convergence_required() and not result[0]:
+        raise RuntimeError(f'DF-CCSD amplitudes did not converge within {mycc.max_cycle} cycles')
+    return result
 
 
 @custom_vjp
@@ -534,6 +541,8 @@ def _dfccsd_kernel_custom_bwd(res, cotangent):
         response_vector_mib=resource_profile.estimated_array_mib(lambda_vec),
         converged=lambda_converged,
     )
+    if convergence_required() and not lambda_converged:
+        raise RuntimeError(f'DF-CCSD lambda response did not converge within {mycc.max_cycle} cycles')
     profile_lagrangian = resource_profile.start()
     eris_bar = lagrangian_grad(mycc, eris, t1, t2, bar_e_val, lambda_vec,
                               intermediates=intermediates)

@@ -197,6 +197,55 @@ and the complete domain MP2 baseline, including weak-pair completion:
 
 `E_corr = E_MP2_domain + sum_f (E_CCSD,f + E_(T),f - E_MP2_LIS,f)`.
 
+### Numerical Cartesian Hessians
+
+`numerical_hessian.kernel` differentiates deterministic total CCSD(T) nuclear
+gradients. Reuse the `build_mf` and `select_cc` callbacks from the example above:
+
+```python
+from pyscfad.dlno_stc import numerical_hessian
+
+result = numerical_hessian.kernel(
+    mol, build_mf, build_static=select_cc,
+    baseline_controls=controls, matrix_controls=controls,
+    step=0.005, richardson=True,
+)
+H = result.hessian  # (3*natm, 3*natm), Eh/bohr**2
+```
+
+Central differences at `step` and `step/2` are combined as
+`(4*H(step/2) - H(step))/3`. This requires `12*natm` displaced gradients;
+`richardson=False` uses `6*natm`. Rows and columns follow atom-major x,y,z
+order. `hessian_coarse`, `hessian_fine`, and `raw_hessian` retain the original
+matrices; `hessian` is symmetric by default (`symmetrize=False` disables this).
+`antisymmetry_max` and `extrapolation_correction_max` report numerical
+diagnostics, not rigorous error bounds. The geometry is not optimized and the
+result is not mass-weighted.
+
+The driver runs a reference SCF and materializes domain/LIS labels, ranks,
+smooth frame anchors, and quadrature grids once. Each displacement rebuilds
+the continuous orbitals, integrals, amplitudes, and their full responses.
+`ccsd.materialize_static_selections(mf, plan, ...)` also exposes this
+selection-only operation separately, without a CC solve. Fixed selections
+define a local energy surface; the expected extrapolation convergence still
+requires smooth, well-converged gradients. Tighten SCF, localization, CC and
+response tolerances accordingly. The Hessian wrapper explicitly disables ED
+and LIS auxiliary compression until its rank replay is supported. It rejects
+unconverged SCF, CC amplitudes, and CC lambda responses before saving a point;
+the checked response path requires `pyscfad_dfccsd_custom_response=True`.
+
+For resumable calculations, pass `checkpoint_dir` and a nonempty
+`checkpoint_metadata` dictionary containing all scientific settings used by
+the callbacks and global configuration, including convergence tolerances and
+selection thresholds. Repeat with `resume=True` to reuse saved reference
+selections and completed gradients. The molecule, stencil, explicit solver
+options (including threading/memory controls), effective CC settings, and
+metadata must match. Atomic checkpoints are written after each
+gradient; an interrupted gradient is recomputed. Use fresh geometry-specific
+integral storage inside `build_mf`; reference-geometry integral files must not
+be attached to displaced molecules. The current Hessian driver uses serial
+gradient calls with the usual native threading.
+
 ### Global MP2 baseline and direct Coulomb V selection
 
 ```python

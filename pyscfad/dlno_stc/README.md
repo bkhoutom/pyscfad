@@ -66,6 +66,27 @@ the existing CC selection and energy/gradient APIs then use it automatically.
 The saved `physical_groups` remain the atom partition used for domains; CC/LIS
 records are indexed by individual orbital records.
 
+For geometry optimization with `atom` or `atom_singleton`, keep the first
+geometry's `DomainSelections` and pass it as `atom_reference` when building
+domains at each subsequent geometry. Use the same atom order and AO basis.
+The default without a reference is maximum Löwdin population.
+
+```python
+first = dlno_stc.build_domain_selections(mf0, frozen=1, boys_grouping="atom_singleton")
+current = dlno_stc.build_domain_selections(
+    mf, frozen=1, boys_grouping="atom_singleton", atom_reference=first,
+)
+```
+
+The reference only resolves near-ties. A one-to-one match maximizes the sum
+of absolute orbital overlaps between geometries. An orbital keeps its initial
+atom if its matched overlap exceeds 0.99 and the gap between the largest
+current population and that atom's population is below 1e-5. Otherwise the
+current maximum wins.
+This preserves the current Boys orbitals and their response. On restart,
+recover `first` from `ccsd.load_static_selections(first_checkpoint, mol0).mp2_static`.
+Keep the same first geometry even if the optimizer rejects a trial step.
+
 With ordinary virtual selection (`sequential_virtual=False`), all per-orbital
 W matrices are constructed before the group's CC solves. Deterministic W shares
 factor propagation and amplitude construction across targets, bounded by
@@ -548,6 +569,9 @@ included when computing forces.
 
 Both methods accept `init_guess`, `conv_tol`, `conv_tol_grad`, `max_cycle`,
 `max_saddle_escapes`, `symmetry` and `gmres_options` in `lo_kwargs`.
+The default limit is 10 negative-curvature restarts. Localization stops
+once it finds a stable minimum. Replaying a saved branch uses zero escapes
+to preserve its orbital labels.
 `gmres_options` controls the localization response solve (default `tol=1e-7`,
 `atol=1e-7`); it is separate from the CCSD lambda-equation controls.
 

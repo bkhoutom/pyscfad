@@ -24,6 +24,8 @@ from pyscfad.scf.hf import RHF
 from pyscfad.tools import resource_profile
 
 _PAO_ORTH_THRESHOLD = 1e-6
+_ATOM_POPULATION_TIE = 1e-5
+_ATOM_MATCH_OVERLAP = 0.99
 
 
 @dataclass(frozen=True)
@@ -787,12 +789,53 @@ def _validate_boys_target_groups(frag_lolist, nocc):
     return tuple(groups)
 
 
-def _boys_atom_groups(mol, targets, singleton_groups):
+def _reference_atom_columns(mol, targets, atom_groups, reference):
+    """Resolve near-ties against the first geometry, without rotating any LOs."""
+    from pyscf import gto
+    from scipy.optimize import linear_sum_assignment
+
+    coeff = numpy.asarray(reference.target_reference_coeff)
+    coords = numpy.asarray(reference.target_reference_coords)
+    if (reference.boys_grouping not in ("atom", "atom_singleton")
+            or coeff.shape != targets.shape or coords.shape != (mol.natm, 3)):
+        raise ValueError("atom_reference requires matching atom-grouped Boys selections")
+
+    pop = tools.lo_fragment_populations(mol, targets, atom_groups)
+    owner = pop.argmax(axis=1)
+    best = pop.max(axis=1)
+    # Avoid a cross-geometry AO integral when no assignment can change.
+    if numpy.any(((best[:, None] - pop) < _ATOM_POPULATION_TIE).sum(axis=1) > 1):
+        current = mol.to_pyscf() if hasattr(mol, "to_pyscf") else mol
+        initial = current.set_geom_(coords, unit="Bohr", inplace=False)
+        cross = gto.intor_cross("int1e_ovlp", initial, current)
+        overlap = numpy.abs(coeff.T @ cross @ targets)
+        old, new = linear_sum_assignment(-overlap)
+
+        # Saved groups index target records, which can be in a different order
+        # from the Boys columns. Empty atom groups were omitted on disk.
+        if len(reference.physical_groups) == len(atom_groups):
+            previous = numpy.empty_like(owner)
+            for atom, records in enumerate(_physical_groups(reference)):
+                for record in records:
+                    previous[reference.frag_lolist[record]] = atom
+        else:
+            initial_groups = tools.autofrag(initial, H2heavy=True)
+            previous = tools.lo_fragment_populations(initial, coeff, initial_groups).argmax(axis=1)
+        gap = best[new] - pop[new, previous[old]]
+        keep = (overlap[old, new] > _ATOM_MATCH_OVERLAP) & (gap < _ATOM_POPULATION_TIE)
+        owner[new[keep]] = previous[old[keep]]
+    return [numpy.flatnonzero(owner == i) for i in range(len(atom_groups))]
+
+
+def _boys_atom_groups(mol, targets, singleton_groups, *, atom_reference=None):
     """Assign active Boys columns by Löwdin population, returning record indices."""
     nocc = numpy.shape(targets)[1]
     singletons = _validate_boys_target_groups(singleton_groups, nocc)
     atom_groups = tools.autofrag(mol, H2heavy=True)
-    column_groups = tools.map_lo_to_frag(mol, targets, atom_groups, verbose=0)
+    if atom_reference is None:
+        column_groups = tools.map_lo_to_frag(mol, targets, atom_groups, verbose=0)
+    else:
+        column_groups = _reference_atom_columns(mol, targets, atom_groups, atom_reference)
     columns = tuple(_grouping_indices(group, nocc, "Boys atom-group indices")
                     for group in column_groups if len(group))
     if sorted(column for group in columns for column in group) != list(range(nocc)):
@@ -868,7 +911,7 @@ def build_domain_selections(
     mf, *, frozen, thresholds=None, lo_kwargs=None, target_coeff=None,
     frag_lolist=None, pair_energy_model="multipole",
     boys_grouping="singleton", correlation_auxbasis=None, full_domain=False,
-    mp2_laplace_points=6, mp2_grid=None, domain_link=False,
+    mp2_laplace_points=6, mp2_grid=None, domain_link=False, atom_reference=None,
 ):
     """Select the global pair graph and lightweight fragment domain plans.
 
@@ -879,6 +922,9 @@ def build_domain_selections(
     weak screens and target records remain individual occupied orbitals.
     ``boys_grouping="atom_singleton"`` uses the same atom domains and MP2
     partition, with one W/LIS/CC correction per original occupied orbital.
+    For these two modes, pass the first geometry's DomainSelections as
+    ``atom_reference`` to break population ties (<1e-5) for orbitals matched
+    by absolute overlap (>0.99). Use the same atoms, order and AO basis.
     ``boys_grouping="system"`` automatically uses full molecular domains
     and puts every active occupied target in one physical fragment.
     ``"molecule"`` is accepted as a compatibility alias for ``"system"``.
@@ -905,6 +951,8 @@ def build_domain_selections(
     if not isinstance(thresholds, BoysDomainThresholds):
         raise TypeError("thresholds must be BoysDomainThresholds")
     boys_grouping = _normalize_boys_grouping(boys_grouping)
+    if atom_reference is not None and boys_grouping not in ("atom", "atom_singleton"):
+        raise ValueError("atom_reference requires atom or atom_singleton grouping")
     if not isinstance(full_domain, (bool, numpy.bool_)):
         raise TypeError("full_domain must be a boolean")
     if not isinstance(domain_link, (bool, numpy.bool_)):
@@ -984,7 +1032,7 @@ def build_domain_selections(
         if boys_grouping == "system":
             physical_groups = (numpy.arange(len(groups), dtype=numpy.int32),)
         elif boys_grouping in ("atom", "atom_singleton"):
-            physical_groups = _boys_atom_groups(mol, targets, groups)
+            physical_groups = _boys_atom_groups(mol, targets, groups, atom_reference=atom_reference)
         else:
             physical_groups = tuple(numpy.array([i], dtype=numpy.int32) for i in range(len(groups)))
         ao2pao = numpy.full(mol.nao, -1, dtype=numpy.int32)

@@ -136,7 +136,7 @@ def test_stc_selection_and_stationary_replay_use_lambda_objective(reference):
              'init_guess':np.eye(4)}
     static,data,data_pb,receipt=driver._select_domain_reference(mf,
         lambda reference:build_domain_selections(reference,frozen=1,
-            force_full_domains=True,lo_kwargs=options))
+            full_domain=True,lo_kwargs=options))
     assert static.lo_kwargs['method']=='lambda_boys'
     common,pullback,pending=receipt.take(static)
     assert pending is None

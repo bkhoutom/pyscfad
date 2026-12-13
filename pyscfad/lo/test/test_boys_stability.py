@@ -4,7 +4,38 @@ from contextlib import contextmanager
 import numpy as np
 import pytest
 from pyscf import gto
+from pyscfad.gto import Mole
 from pyscfad.lo import boys
+from pyscfad.lo.lambda_boys import lambda_boys
+
+
+def _use_dipoles(monkeypatch, dipoles):
+    @contextmanager
+    def cache(loc, mo_coeff=None):
+        loc._boys_dipole_cache = (dipoles, 0.)
+        try:
+            yield
+        finally:
+            del loc._boys_dipole_cache
+
+    monkeypatch.setattr(boys.Boys, '_cache_dipoles', cache)
+    return cache
+
+
+@pytest.mark.parametrize('localize', [boys.boys, lambda_boys])
+def test_default_escapes_four_independent_saddle_directions(monkeypatch, localize):
+    # Four independent pairs with distinct curvatures. Each escape breaks
+    # the symmetry of one pair, leaving the others stationary.
+    dipoles = np.zeros((3, 8, 8))
+    dipoles[0] = np.kron(np.diag([1., 2., 3., 4.]), [[0., 1.], [1., 0.]])
+    _use_dipoles(monkeypatch, dipoles)
+    mol = Mole(atom='H 0 0 0', spin=1, basis='sto-3g', verbose=0)
+    mol.build(trace_exp=False, trace_ctr_coeff=False)
+    options = dict(fock=np.zeros((8, 8))) if localize is lambda_boys else {}
+    u = np.asarray(localize(mol, np.eye(8), init_guess=np.eye(8),
+                            conv_tol_grad=1e-8, conv_tol=1e-12, **options))
+    centers = np.diag(u.T @ dipoles[0] @ u)
+    np.testing.assert_allclose(np.sort(centers), [-4., -3., -2., -1., 1., 2., 3., 4.], atol=1e-8)
 
 
 def test_differentiable_boys_escapes_symmetric_stationary_saddle(monkeypatch):
@@ -13,15 +44,7 @@ def test_differentiable_boys_escapes_symmetric_stationary_saddle(monkeypatch):
     dipoles = np.zeros((3, 3, 3))
     dipoles[0] = [[0., 1., 0.], [1., 0., 0.], [0., 0., 3.]]
 
-    @contextmanager
-    def cache(loc):
-        loc._boys_dipole_cache = (dipoles, 0.)
-        try:
-            yield
-        finally:
-            del loc._boys_dipole_cache
-
-    monkeypatch.setattr(boys.Boys, '_cache_dipoles', cache)
+    cache = _use_dipoles(monkeypatch, dipoles)
     mol = gto.M(atom='H 0 0 0', spin=1, verbose=0)
     loc = boys.Boys(mol, np.eye(3))
     with cache(loc):
@@ -91,18 +114,19 @@ def persistent_saddle(monkeypatch):
 
     def restarted(loc, **kwargs):
         calls.append(1)
-        return expm(.2*len(calls)*generator), np.arange(2)
+        return expm(.1*len(calls)*generator), np.arange(2)
 
     monkeypatch.setattr(boys, 'kernel', restarted)
     return loc, calls
 
 
-def test_at_most_three_escapes_then_accept_stationary_saddle(persistent_saddle):
+@pytest.mark.parametrize('options, limit', [({}, 10), ({'max_saddle_escapes': 3}, 3)])
+def test_bounded_escapes_then_accept_stationary_saddle(persistent_saddle, options, limit):
     loc, calls = persistent_saddle
-    with pytest.warns(RuntimeWarning, match='three saddle escapes exhausted'):
-        u, order = boys._stabilize_boys(loc, np.eye(2), np.arange(2))
-    assert len(calls) == 3
-    np.testing.assert_allclose(u[1,0], np.sin(.6))
+    with pytest.warns(RuntimeWarning, match='saddle escapes exhausted'):
+        u, order = boys._stabilize_boys(loc, np.eye(2), np.arange(2), **options)
+    assert len(calls) == limit
+    np.testing.assert_allclose(u[1,0], np.sin(.1*limit))
     np.testing.assert_array_equal(order, [0, 1])
 
 
@@ -133,7 +157,7 @@ def test_keep_earlier_stationary_candidate_if_restart_does_not_converge(persiste
     loc.get_grad = lambda u: np.array([0. if np.allclose(u, np.eye(2)) else 1e-3])
     with pytest.warns(RuntimeWarning, match='retaining the best stationary'):
         u, _ = boys._stabilize_boys(loc, np.eye(2), np.arange(2))
-    assert len(calls) == 3
+    assert len(calls) == 10
     np.testing.assert_array_equal(u, np.eye(2))
 
 
@@ -142,7 +166,7 @@ def test_nonstationarity_is_distinct_from_negative_curvature(persistent_saddle):
     loc.get_grad = lambda u: np.array([1e-3])
     with pytest.raises(RuntimeError, match='No sufficiently stationary Boys solution'):
         boys._stabilize_boys(loc, np.eye(2), np.arange(2))
-    assert len(calls) == 3
+    assert len(calls) == 10
 
 
 def test_replay_disables_escapes_without_freezing_response_branch(persistent_saddle):

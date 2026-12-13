@@ -29,6 +29,9 @@ from pyscfad.soscf.ciah import (
 from pyscfad.tools.linear_solver import gen_gmres, precond_by_hdiag, eager_gmres
 from pyscfad.scipy.linalg import logm
 
+DEFAULT_MAX_SADDLE_ESCAPES = 10
+
+
 # modified from pyscf v2.6
 def kernel(localizer, mo_coeff=None, callback=None, verbose=None,
            return_u=False):
@@ -353,7 +356,7 @@ def _lowest_curvature(loc, u):
     return value, direction
 
 
-def _stabilize_boys(loc, u, sorted_idx, *, max_saddle_escapes=3):
+def _stabilize_boys(loc, u, sorted_idx, *, max_saddle_escapes=DEFAULT_MAX_SADDLE_ESCAPES):
     """Try bounded saddle escapes, retaining the best stationary candidate."""
     from scipy.linalg import expm
     from scipy.sparse.linalg import ArpackError
@@ -363,7 +366,6 @@ def _stabilize_boys(loc, u, sorted_idx, *, max_saddle_escapes=3):
         tolerance = numpy.sqrt(loc.conv_tol * .1)
     best = None
     reason = ('saddle escapes disabled for branch replay' if max_saddle_escapes == 0
-              else 'three saddle escapes exhausted' if max_saddle_escapes == 3
               else f'{max_saddle_escapes} saddle escapes exhausted')
     for attempt in range(max_saddle_escapes + 1):
         value = loc.cost_function(u)
@@ -409,7 +411,7 @@ def _stabilize_boys(loc, u, sorted_idx, *, max_saddle_escapes=3):
 def _boys(x, mol, mo_coeff, *,
           init_guess=None,
           conv_tol=None, conv_tol_grad=None, max_cycle=None,
-          max_saddle_escapes=3, _localizer_factory=None):
+          max_saddle_escapes=DEFAULT_MAX_SADDLE_ESCAPES, _localizer_factory=None):
     if (not isinstance(max_saddle_escapes, (int, numpy.integer))
             or max_saddle_escapes < 0):
         raise ValueError('max_saddle_escapes must be a nonnegative integer')
@@ -449,14 +451,14 @@ def _boys(x, mol, mo_coeff, *,
 def boys(mol, mo_coeff, *,
          init_guess=None,
          conv_tol=None, conv_tol_grad=None, max_cycle=None,
-         symmetry=False, gmres_options=None, max_saddle_escapes=3):
+         symmetry=False, gmres_options=None, max_saddle_escapes=DEFAULT_MAX_SADDLE_ESCAPES):
     '''
     Boys localization. See also `pyscf.lo.boys.Boys`.
 
     Arguments:
         max_saddle_escapes : int
             Maximum negative-curvature restarts after the initial solve.
-            Default is three. Use zero when replaying a previously selected
+            Default is 10. Use zero when replaying a previously selected
             stationary branch: additional escapes could invalidate its saved
             orbital labels. Stationarity and response checks still apply.
         symmetry : bool
@@ -479,7 +481,7 @@ def boys(mol, mo_coeff, *,
         molecule and input orbitals; only small orbital-space rotations are
         performed during optimization.
 
-        By default at most three saddle escapes are attempted. If a minimum
+        Restarts stop as soon as a stationary minimum is found. If a minimum
         cannot be reached, the best sufficiently stationary candidate is
         retained with a warning. Negative curvature is allowed in the response.
         Failure to find any stationary candidate still raises.

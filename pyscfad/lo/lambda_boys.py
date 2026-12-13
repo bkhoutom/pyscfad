@@ -81,7 +81,8 @@ class LambdaBoys(base.Boys):
 
 
 def _solve(x, mol, coeff, fock, *, lambda_=100., init_guess=None,
-           conv_tol=None, conv_tol_grad=None, max_cycle=None, max_saddle_escapes=3):
+           conv_tol=None, conv_tol_grad=None, max_cycle=None,
+           max_saddle_escapes=base.DEFAULT_MAX_SADDLE_ESCAPES):
     return base._boys(x, mol, coeff, init_guess=init_guess, conv_tol=conv_tol,
                      conv_tol_grad=conv_tol_grad, max_cycle=max_cycle,
                      max_saddle_escapes=max_saddle_escapes,
@@ -116,12 +117,14 @@ def _implicit(mol, numerical, lambda_, symmetry, gmres_options):
 
 def lambda_boys(mol, mo_coeff, fock, *, lambda_=100., init_guess=None,
                 conv_tol=None, conv_tol_grad=None, max_cycle=None,
-                symmetry=False, gmres_options=None, max_saddle_escapes=3):
+                symmetry=False, gmres_options=None,
+                max_saddle_escapes=base.DEFAULT_MAX_SADDLE_ESCAPES):
     """Localize with a squared Fock penalty; AO Fock response is retained.
 
     ``lambda_=0`` recovers ordinary Boys. The default 100 uses bohr and Eh,
     and counts both Fij and Fji. The input Fock belongs to the current SCF
     reference and is held fixed during orbital rotations, not during AD.
+    The saddle escape limit follows ordinary Boys. Use zero for branch replay.
     """
     weight = _weight(lambda_)
     if mo_coeff.shape[1] <= 1:

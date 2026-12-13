@@ -74,15 +74,8 @@ def _matpow(A, p):
     e, u = np.linalg.eigh(A)
     return np.dot(u*e**p, u.T)
 
-def map_lo_to_frag(mol, orbloc, frag_atmlist, verbose=None):
-    r''' Assign input LOs (assumed orthonormal) to fragments using the Lowdin charge.
-
-    For each IAO 'i', a 1D array, [p_1, p_2, ... p_nfrag], is computed, where
-        p_ifrag = \sum_{mu on fragment i} ( (s1e^{1/2}*orbloc)[mu,i] )**2.
-    '''
-    if verbose is None: verbose = mol.verbose
-    log = logger.Logger(mol.stdout, verbose)
-
+def lo_fragment_populations(mol, orbloc, frag_atmlist):
+    """Löwdin populations with one row per orbital and one column per fragment."""
     if hasattr(mol, 'pbc_intor'):
         s1e = mol.pbc_intor('int1e_ovlp')
     else:
@@ -93,8 +86,14 @@ def map_lo_to_frag(mol, orbloc, frag_atmlist, verbose=None):
     aoind_by_frag = [np.concatenate([range(*aoslice_by_atom[atm][-2:])
                                      for atm in atmlist])
                      for atmlist in frag_atmlist]
-    plo_frag = np.array([plo_ao[aoind].sum(axis=0)
-                         for aoind in aoind_by_frag]).T
+    return np.array([plo_ao[aoind].sum(axis=0) for aoind in aoind_by_frag]).T
+
+
+def map_lo_to_frag(mol, orbloc, frag_atmlist, verbose=None):
+    """Assign orthonormal LOs to fragments by maximum Löwdin population."""
+    if verbose is None: verbose = mol.verbose
+    log = logger.Logger(mol.stdout, verbose)
+    plo_frag = lo_fragment_populations(mol, orbloc, frag_atmlist)
     lo_frag_map = plo_frag.argmax(axis=1)
     nlo, nfrag = plo_frag.shape
     for i in range(nlo):

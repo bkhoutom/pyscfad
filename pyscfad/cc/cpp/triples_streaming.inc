@@ -133,7 +133,7 @@ stc_triples::triples_result triples_stream_kernel(const stc_triples::triples_pre
                 if(failed) continue;
                 try {
                     const auto ijk=blocks[first+b];
-                    const tuple base{{{ijk[0],ijk[1],ijk[2],0,0,0}},0};
+                    const tuple base=triples_block_tuple(ijk);
                     const double tick=omp_get_wtime();
                     triples_left_one_permutation(banks[0]->tensors,layout,base,packed,
                                                  no,nv,raw,tmp,workspace);
@@ -161,7 +161,7 @@ stc_triples::triples_result triples_stream_kernel(const stc_triples::triples_pre
                     if(failed) continue;
                     try {
                         const auto b=blocks[first+index];
-                        const tuple base{{{b[0],b[1],b[2],0,0,0}},0};
+                        const tuple base=triples_block_tuple(b);
                         const double tick=omp_get_wtime();
                         auto& selected_bank=*banks[0];
                         auto& bank=selected_bank.tensors;auto& locks=*selected_bank.locks;

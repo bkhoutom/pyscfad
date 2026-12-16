@@ -191,6 +191,7 @@ void bind_point(py::module_& module) {
     module.attr("TRIPLES_RIGHT_PROFILE")=true;
     module.attr("TRIPLES_MAX_STREAMING_BLOCKS")=Triples::maximum_streaming_blocks;
     module.attr("TRIPLES_MRCC_PARTITION")=true;
+    module.attr("TRIPLES_PROJECTED_GV_PACK")=true;
     module.attr("TRIPLES_CONFIGURABLE_WORKSPACE")=true;
     module.def("triples_mrcc_point",[](py::tuple values,double weight,bool with_grad,
             py::handle workspace_limit,py::handle block_batch_size,bool profile_grouped) {

@@ -30,7 +30,7 @@ triples_adjoint_plan triples_group_plan(const std::vector<tensor>& bank,
     std::map<std::tuple<size_t,size_t,size_t>,size_t> lookup;
     for(size_t b=0;b<count;++b) {
         const auto ijk=blocks[first+b];
-        const tuple base{{{ijk[0],ijk[1],ijk[2],0,0,0}},0};
+        const tuple base=triples_block_tuple(ijk);
         for(size_t p=0;p<6;++p) {
             const auto op=quadrature_describe(layout,permute(base,p,true),0);
             const size_t term=result.terms.size();result.terms.emplace_back(op,p,b);
@@ -69,7 +69,7 @@ struct triples_direct_adjoint {
     triples_direct_adjoint(const std::vector<tensor>& bank,const triples_layout& layout,bool enabled) {
         gv_swap.resize(bank.size());to_normal.resize(bank.size());to_swap.resize(bank.size());
         if(!enabled) return;
-        gv_ids={GV,layout.projected[0][GV][0]};
+        gv_ids={layout.projected[0][GV][0]};
         to_ids={T2O,layout.projected[0][T2O][1]};
         for(size_t id:gv_ids) gv_swap[id].set_size(bank[id].value.n_elem);
         for(size_t id:to_ids) {

@@ -1,8 +1,16 @@
 // Group the twelve connected GEMMs into abc and bac output orderings.
 // A matrix transpose puts the singleton virtual index first or last for
-// free. Only terms whose singleton is b need the second cube. One final
-// (ab) permutation combines them. This uses no integral/T2 symmetry: the
-// independent prepared-input cotangents remain exactly defined.
+// free. One final (ab) permutation combines the two cubes. This uses no
+// integral/T2 symmetry. Independent input cotangents are preserved.
+
+// Blocks are enumerated as (s,j,k) with k<=j. Rotate the simultaneous
+// occupied/virtual triples so the selected leg is last in the numerator,
+// disconnected singles and grouped reverse. The spin sum commutes with
+// this relabeling. Keep the triangular weight on the original j,k pair.
+inline tuple triples_block_tuple(const std::array<size_t,3>& block) {
+    return tuple{{{block[1],block[2],block[0],0,0,0}},2};
+}
+
 struct triples_left_pack {
     std::vector<dense::Matrix> value,bar;
     std::vector<size_t> ids;
@@ -13,7 +21,7 @@ struct triples_left_pack {
     explicit triples_left_pack(const std::vector<tensor>& bank,
             const triples_layout& layout,bool gradient,bool cache_occupied=false) {
         value.resize(bank.size());bar.resize(bank.size());
-        ids={GV,layout.projected[0][GV][0]};
+        ids={layout.projected[0][GV][0]};
         for(auto id:ids) {
             value[id].set_size(bank[id].value.n_elem);
             if(gradient) bar[id].set_size(bank[id].value.n_elem);
@@ -74,7 +82,10 @@ struct triples_output_order {
     triples_output_order(size_t p,bool occupied) {
         const auto* axes=permutations[p];
         const size_t singleton=axes[occupied ? 0 : 2];
-        alternate=singleton==1;
+        // For the virtual term bac, write directly to the bac cube.
+        // abc, bca, acb, bac now all use natural GV pair order. Only
+        // cab and cba need swapped pairs, and both have selected GV.
+        alternate=singleton==1 || (!occupied && axes[0]==1 && singleton==2);
         const size_t order[3]={alternate ? 1u : 0u,alternate ? 0u : 1u,2};
         singleton_first=singleton==order[0];
         swap_pair=axes[occupied ? 1 : 0]!=order[singleton_first ? 1 : 0];

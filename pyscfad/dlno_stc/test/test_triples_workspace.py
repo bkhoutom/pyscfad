@@ -42,6 +42,11 @@ def test_native_workspace_above_16_gib_preserves_energy_and_bars(with_grad):
     default = native.triples_mrcc_point(prepared, with_grad=with_grad)
     larger = native.triples_mrcc_point(prepared, with_grad=with_grad,
                                       workspace_limit_bytes=68719476736)
+    no, nv = prepared[0].shape
+    ns = prepared[8].shape[0]
+    # Only projected GV needs swapped pairs. T2O keeps both pair orders.
+    elements = ns * nv**3 + 2 * no * (no + ns) * nv**2
+    assert default['rank_four_packing_bytes'] == 8 * (1 + int(with_grad)) * elements
     assert default['workspace_budget_bytes'] == 17179869184
     assert larger['workspace_budget_bytes'] == 68719476736
     np.testing.assert_allclose(larger['energy'], default['energy'], rtol=3e-12, atol=3e-13)

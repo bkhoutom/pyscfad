@@ -26,6 +26,7 @@ from pyscfad import lib
 from pyscfad.tools import resource_profile
 from pyscf.lib import current_memory, param
 from .controls import DEFAULT_TRIPLES_TRACE_EXPONENT, _finite_control
+from ._triples_bars import TriplesBars
 
 NAMES = ('t1', 't2', 'Bvo', 'Boo', 'Bvv', 'fov')
 INTEGRAL_NAMES = ('t1', 't2', 'ovvv', 'ovoo', 'ovov', 'fov')
@@ -129,6 +130,16 @@ def _integral_blocks(eris, no, nv):
     return tuple(blocks)
 
 
+def _df_gradient_inputs(eris):
+    """Only redirect derivatives of blocks known to be built from these factors."""
+    stored = getattr(eris, '__dict__', {})
+    if not getattr(eris, '_triples_df_integrals', False) and any(
+            stored.get(name) is not None for name in ('ovvv', 'ovoo', 'ovov')):
+        return None
+    factors = (eris.Lov, eris.Loo, eris.Lvv)
+    return factors if all(x is not None for x in factors) else None
+
+
 def make_solver(controls, grid, *, with_grad):
     nodes, weights, _ = grid
     removed = {'dressing', 'dressing_backend', 'adaptive', 'integral_transform'} & controls.keys()
@@ -161,12 +172,16 @@ def make_solver(controls, grid, *, with_grad):
     seeds = np.random.SeedSequence([seed, 0x4c41504c]).generate_state(2 * len(nodes), dtype=np.uint64)
     max_memory = 0.
 
-    def run(inputs):
+    def run(inputs, cache):
+        df_factors = None
+        if cache is not None:
+            df_factors = inputs[2:5]
+            inputs = (*inputs[:2], *cache, *inputs[5:])
         if partition == 'mrcc':
             from .mrcc_triples import run_mrcc
             from .controls import DEFAULT_TRIPLES_WORKSPACE_GIB
             return run_mrcc(inputs, nodes, weights, with_grad=with_grad,
-                max_memory=max_memory,
+                max_memory=max_memory, df_factors=df_factors,
                 workspace_gib=controls.get('workspace_gib', DEFAULT_TRIPLES_WORKSPACE_GIB))
         started = time.perf_counter()
         count = len(nodes)
@@ -211,7 +226,7 @@ def make_solver(controls, grid, *, with_grad):
             del pilots
             pilot_seconds += time.perf_counter() - phase
         energy, variance, samples = 0., 0., 0
-        bars = tuple(np.zeros_like(x) for x in inputs) if with_grad else None
+        bars = TriplesBars(inputs, df_factors) if with_grad else None
         native_seconds = 0.
         production_seconds, pullback_seconds = 0., 0.
         native_timings = {name: 0. for name in ('probability_setup_seconds',
@@ -291,7 +306,7 @@ def make_solver(controls, grid, *, with_grad):
             sampling_threads = max(sampling_threads, int(result.get('sampling_threads', 0)))
             if with_grad:
                 phase = time.perf_counter()
-                transformed_bars = tuple(result['cotangents'])
+                transformed_bars = tuple(result.pop('cotangents'))
                 # The binding returns independent writable NumPy arrays, used
                 # only here. Reuse them instead of allocating a weighted copy.
                 for bar in transformed_bars:
@@ -300,10 +315,9 @@ def make_solver(controls, grid, *, with_grad):
                     cache_limit_bytes=_dressing_cache_bytes(max_memory))
                 dressing_cache_peak_bytes = max(dressing_cache_peak_bytes,
                                                  dresser.peak_cache_bytes)
-                for a, b in zip(bars, contribution):
-                    np.add(a, b, out=a)
-                jax.block_until_ready(bars)
-                del contribution, transformed_bars, bar
+                del transformed_bars, bar
+                bars.add(contribution)
+                del contribution
                 pullback_seconds += time.perf_counter() - phase
             del result
         elapsed = time.perf_counter() - started
@@ -351,23 +365,24 @@ def make_solver(controls, grid, *, with_grad):
                      if name.endswith('_seconds')},
             blas_threads=native_blas_threads,
             with_grad=with_grad, seed=int(seed))
-        return (jnp.asarray(energy), jax.tree_util.tree_map(jnp.asarray, diagnostics)), bars
+        return (jnp.asarray(energy), jax.tree_util.tree_map(jnp.asarray, diagnostics)), (
+            bars.values if with_grad else None)
 
     @jax.custom_vjp
-    def evaluate(*inputs):
-        return run(inputs)[0]
+    def evaluate(inputs, cache):
+        return run(inputs, cache)[0]
 
-    def forward(*inputs):
-        return run(inputs)
+    def forward(inputs, cache):
+        return run(inputs, cache)
 
     def backward(bars, output_bar):
         if not resource_profile.enabled() or any(isinstance(value, jax.core.Tracer)
                 for value in jax.tree_util.tree_leaves((bars, output_bar))):
-            return tuple(output_bar[0] * value for value in bars)
+            return tuple(output_bar[0] * value for value in bars), None
         with resource_profile.section('stc.triples.pullback_scale', seed=int(seed)):
             scaled = tuple(output_bar[0] * value for value in bars)
             jax.block_until_ready(scaled)
-        return scaled
+        return scaled, None
 
     evaluate.defvjp(forward, backward)
 
@@ -381,9 +396,16 @@ def make_solver(controls, grid, *, with_grad):
         # Cached tensors retain the same physical integral response as DF
         # construction. Missing blocks are contracted once, outside quadrature.
         tensors = _integral_blocks(eris, no, t1.shape[1])
+        factors = _df_gradient_inputs(eris) if with_grad else None
+        # Read cached primals once. The pointwise DF pullback already accounts
+        # for their entire response, so no second gradient flows via the cache.
+        cache = None
+        if factors is not None:
+            cache = jax.lax.stop_gradient(tensors)
+            tensors = factors
         inputs = (t1, t2, *tensors,
                   eris.fock[:no, no:], eris.fock[:no, :no], eris.fock[no:, no:], u)
-        energy, diagnostics = evaluate(*inputs) if with_grad else run(inputs)[0]
+        energy, diagnostics = evaluate(inputs, cache) if with_grad else run(inputs, cache)[0]
         return energy, diagnostics
 
     return solver

@@ -269,6 +269,8 @@ def _contract_vvvv_t2(mycc, mol, Lvv, t2, out=None, verbose=None, vvvv=None):
 
 
 class _ChemistsERIs(ccsd._ChemistsERIs):
+    # Cached ovvv, ovoo and ovov are products of this frame's DF factors.
+    _triples_df_integrals = True
     _dynamic_attr = {'Loo', 'Lvv', 'Lov', '_vvvv_pair'}
 
     def __init__(self, mol=None):

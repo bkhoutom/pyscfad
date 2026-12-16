@@ -328,6 +328,8 @@ class _SharedFrameERIs:
     path also needs ovvv, constructed only on first use, in this same frame.
     All arrays retain their physical integral/Fock derivatives.
     """
+    _triples_df_integrals = True
+
     def __init__(self, local):
         for name in ('fock', 'Loo', 'Lov', 'ovov', 'ovoo', 'mo_coeff', 'nocc', 'nvir', 'naux'):
             setattr(self, name, getattr(local, name))

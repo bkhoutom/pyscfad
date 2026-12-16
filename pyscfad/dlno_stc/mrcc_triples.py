@@ -15,10 +15,12 @@ import numpy as np
 from pyscf.lib import current_memory
 
 from .controls import DEFAULT_TRIPLES_WORKSPACE_GIB, _finite_control
+from ._triples_bars import TriplesBars
 
 
 def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
-             workspace_gib=DEFAULT_TRIPLES_WORKSPACE_GIB):
+             workspace_gib=DEFAULT_TRIPLES_WORKSPACE_GIB, df_factors=None):
+    """With DF factors, return Lov, Loo, Lvv bars in place of the three ERI bars."""
     from .smooth_triples import _dressing_cache_bytes
     workspace_gib = _finite_control('workspace_gib', workspace_gib)
     from . import _native_triples as native
@@ -44,7 +46,7 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
         if not np.isfinite(cap) or cap < 0:
             raise ValueError('PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB must be finite and nonnegative')
         batch = min(batch, max(1, int(cap*1024**2)//block_bytes))
-    bars = tuple(np.zeros_like(x) for x in inputs) if with_grad else None
+    bars = TriplesBars(inputs, df_factors) if with_grad else None
     energies, prepare, kernel, pullback, build, singles, reverse = ([] for _ in range(7))
     maxima = dict(resident_tensor_bytes=0, reverse_buffer_bytes=0,
         deterministic_workspace_bytes=0, numerator_cache_peak_bytes=0,
@@ -82,8 +84,7 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
         tick = time.perf_counter()
         if with_grad:
             contribution = engine.pullback(float(node), result.pop('cotangents'), cache_limit_bytes=cache)
-            for total, value in zip(bars, contribution):
-                np.add(total, value, out=total)
+            bars.add(contribution)
             del contribution
         pullback.append(time.perf_counter()-tick if with_grad else 0.)
     diagnostics = dict(standard_error=0., samples=0, pilot_samples=0, target_met=True,
@@ -113,4 +114,5 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
         diagonal_virtual_points=sum(engine.virtual_diagonal_at(float(t)) for t in nodes),
         selected_occupied_frame=engine.selected_occupied_frame,
         **maxima)
-    return (jnp.asarray(sum(energies)), jax.tree_util.tree_map(jnp.asarray, diagnostics)), bars
+    return (jnp.asarray(sum(energies)), jax.tree_util.tree_map(jnp.asarray, diagnostics)), (
+        bars.values if with_grad else None)

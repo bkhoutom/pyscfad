@@ -133,6 +133,15 @@ requires no additional full ovvv copy or six-index triples tensor. Only the
 current quadrature node retains a reverse tape, bounded by available memory;
 otherwise the dresser recomputes intermediate transforms during reverse.
 
+For DF gradients, both triples modes contract each node's `ovvv`, `ovoo`
+and `ovov` derivatives into `Lov`, `Loo` and packed `Lvv` before processing
+the next node. The forward pass still reuses the CCSD integral cache.
+This trades repeated DF contractions for smaller gradient accumulators.
+The current node still has four-index derivatives, and the `t2` gradient
+remains an amplitude tensor. Independent integral inputs retain their
+own gradients. A custom ERI provider can set `_triples_df_integrals = True`
+when all cached blocks are products of its supplied DF factors in the same frame.
+
 Deterministic evaluation uses the MRCC half-Laplace partition through
 `triples_mrcc_point`. Each point builds its connected numerator once and uses
 a combined connected cotangent for the grouped reverse contractions. Occupied

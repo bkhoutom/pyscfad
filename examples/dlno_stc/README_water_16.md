@@ -6,43 +6,25 @@ the MP2 versus CC pipelines, quadratures, and integral storage choices.
 
 ## Bulk water16 from the completed SGX benchmark
 
-The completed November 10 SGX energy-and-force run is recorded in the local
-`results/water16_water24_sgx_dlno_ccsdt_frozen64_recovery_20261110/` archive:
-`recovery_report.md` and `water16/attempt_1/settings.json`. These archived
-outputs are excluded from this repository.
-It used cc-pVTZ, 16 frozen oxygen cores, 16 atom-grouped Boys fragments,
-LIS cutoffs `1e-4`/`3e-5` Eh, and **`pair_energy=1.5e-5` Eh**.
-The saved result was `-1221.4137050689542` Eh with a `(T)` SE of
-`0.099105` mEh, finite forces and 16/16 converged local responses. Its
-2541.76 s wall time and 45.22 GiB peak RSS describe that historical run only.
-
-The new [launcher](run_water_16_bulk_sgx.sh) uses the exact archived geometry
-in [water_16_bulk.xyz](water_16_bulk.xyz), whose SHA256 is
+The [launcher](run_water_16_bulk_sgx.sh) uses the geometry from the
+2026-11-10 SGX benchmark with cc-pVTZ, 16 frozen oxygen cores and 16
+atom-grouped Boys fragments. The coordinates are in
+[water_16_bulk.xyz](water_16_bulk.xyz), whose SHA256 is
 `6696d451e230da0b4cdeed720ab0944a7ec2081011886420291f3bb989e3926f`.
 This bulk-carved cluster differs from the minimized `water_16.xyz` below.
-The [domain input](water_16_bulk_thresholds.json) keeps the recorded numeric
-domain thresholds except the change to `pair_energy=5e-6` Eh:
+The [domain input](water_16_bulk_thresholds.json) sets `pair_energy=5e-6`
+Eh and `ed_pao_rank=1e-6`. The original run used `pair_energy=1.5e-5` Eh
+and predated the separate `ed_pao_rank` option. The current `pao_norm=1e-4`
+is a squared-norm cutoff. Use `pao_norm=1e-8` to match the original norm
+cutoff of `1e-4`.
 
-| Domain parameter | Archived run | New example | Current library default |
-| --- | --- | --- | --- |
-| `pair_energy` (Eh) | `1.5e-5` | `5e-6` | `5e-6` |
-| `pao_norm` | `1e-4` (norm) | `1e-4` (squared norm) | `1e-4` (squared norm) |
-| `bp_occ`, `bp_primary`, `bp_ed` | `0.985`, `0.999`, `0.9998` | Same | Same |
-| `bp_pao`, `domain_pao`, `ed_pao` | `0.98`, `1e-4`, `0.995` | Same | Same |
-| `metric_rank`, `near_pair_distance`, `multipole_order` | `1e-10`, `3.5` bohr, `4` | Same | Same |
+The CC builder requires both occupied and virtual LIS cutoffs. This launcher
+sets them to `1e-4` and `3e-5` Eh. The general water runner defaults to
+`1e-4` and `1e-5` Eh.
 
-The archive used a norm-based parent PAO cutoff. The current example uses
-`pao_norm=1e-4` directly as a squared-norm cutoff; reproducing the old
-`1e-4` norm cutoff would instead require `pao_norm=1e-8`.
-
-The current `ed_pao_rank=1e-6` is also explicit in the input; the old run
-predates that independent option. The public CC builder has **no implicit
-occupied/virtual LIS cutoffs**: both arguments are required. The general
-water runner defaults to `1e-4`/`1e-5` Eh; this launcher explicitly sets
-`1e-4`/`3e-5` Eh.
-
-From the repository root, with PySCFAD and its STC, generated SGX and optional
-C++ CCSD extensions built in the selected Python environment:
+Build the [deterministic extension](../../pyscfad/dlno_stc/README.md#build-and-verification)
+and [generated SGX kernels](../../pyscfadlib/pyscfadlib/sgx/README.md#build-and-use),
+then run the following command from the repository root.
 
 ```bash
 PYTHON_BIN=.venv/bin/python THREADS=32 \
@@ -52,27 +34,23 @@ PYTHON_BIN=.venv/bin/python THREADS=32 \
 
 This runs cold and warm SCF followed by the full CCSD(T) energy and analytic
 forces. The launcher explicitly selects deterministic W, CCSD and (T), with
-**three fitted Laplace points per LIS for (T)**. The archived run used
-stochastic (T); its sampling controls are not part of this example.
+**three fitted Laplace points per LIS for (T)**.
 
 The command uses generated mixed-precision SGX, per-pair screening,
 grid level 2, overlap fitting, `1e-10`/`1e-8` energy/potential tolerances,
 resident half-transformed correlation integrals, and the packed CC virtual
 ladder (`vvvv_direct=False`). The C++ ladder is preferred when its extension
 and sufficient memory are available. SCF does not build global DF factors.
-See the [SGX settings and build guide](../../pyscfadlib/pyscfadlib/sgx/README.md#build-and-use)
-for backend, screening and precision options. Ordinary Boys remains selected.
+The launcher uses ordinary Boys localization.
 Numerical settings are saved in `settings.json`; energy, forces and fragment
 diagnostics go to `deterministic.json`.
 
-`MAX_MEMORY_MB=900000` and `DF_MEMORY_MB=500000` preserve the old workspace
-budgets; set these environment variables for your machine. They are not
-predictions or hard limits on process memory. The launcher uses the current
-pipeline and separate fitted grids: six global MP2 points and three (T) points
-per LIS, replacing the old ten-point smooth-triples setting. Changed code,
-pair screening and quadratures mean the historical energy is not a regression
-target for these new commands. This example has been checked for input/CLI
-consistency; the updated full water16 calculation has not been rerun.
+Adjust the default workspace budgets `MAX_MEMORY_MB=900000` and
+`DF_MEMORY_MB=500000` for your machine. Process memory can exceed these
+budgets. The launcher uses six global MP2 points. The original stochastic
+benchmark used different screening and quadrature settings, so its energy
+is unsuitable as a regression target. The current command has been checked
+for input consistency only.
 
 ## Minimized water-cluster runner
 

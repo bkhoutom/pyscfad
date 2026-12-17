@@ -144,9 +144,10 @@ when all cached blocks are products of its supplied DF factors in the same frame
 
 Deterministic evaluation uses the MRCC half-Laplace partition through
 `triples_mrcc_point`. Each point builds its connected numerator once and uses
-a combined connected cotangent for the grouped reverse contractions. Occupied
-blocks are cached in batches of at most 128, bounded further by
-`PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB`. No fifth-order global numerator is retained.
+a combined connected cotangent for the grouped reverse contractions. The
+deterministic driver batches up to 32 occupied blocks and applies
+`PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB` as an additional limit. No fifth-order
+global numerator is retained.
 The combined numerator-cache and worker-scratch allowance defaults to 16 GiB.
 Set `triples_controls={"mode": "deterministic", "workspace_gib": 64}` to request
 64 GiB, still bounded by the `max_memory` headroom calculated before the native
@@ -253,10 +254,9 @@ positive-target mode can finish and release one point at a time.
 
 ## Deterministic CCSD and response
 
-Deterministic LNO/DLNO fragments use PySCF CPU DF-CCSD iterations and NumPy/BLAS
-lambda response by default. Local Fock, DF and ERI tensors pass in memory;
-the PySCF disk integral builder is bypassed. JAX connects the host solver to
-orbital and geometry response through the custom derivative boundary.
+Deterministic LNO/DLNO fragments pass local Fock, DF and ERI tensors to
+the CPU solver in memory. JAX connects the solver to orbital and geometry
+response through the custom derivative boundary.
 
 The lambda source includes the projected fragment energy and triples response,
 with explicit spin-metric and packed-amplitude conversions. Integral adjoints
@@ -270,15 +270,18 @@ half-transformed DF storage. The native solver caches a packed pair matrix
 when allowed by available memory; otherwise it contracts DF factors in blocks.
 Forward iterations share their cache. Backward builds a cache shared by lambda
 and the integral adjoint, releasing it after the host solve. Packed raw `ovvv`
-integrals remain resident with either ladder policy. The optional C++ ladder
-kernel obtains BLAS from SciPy and uses per-worker GEMM panels; other CCSD
-contractions use the host implementation.
+integrals remain resident with either ladder policy.
+
+The [native CCSD kernels](../../../pyscfad/cc/cpp/README.md) cover the
+residual update, lambda response and DF integral pullbacks. They use SciPy
+BLAS. The Python adapters select kernels according to the available
+workspace and extension capabilities.
 
 The native RCCSD adapter supports real float64 energies and first derivatives;
 the JAX reference path is needed for higher derivatives. DCSD and CC2 do not
 use that adapter. See the [user guide's build section](../../../pyscfad/dlno_stc/README.md#build-and-verification)
-for the optional extension and configuration switches, and
-[SCF/DF performance notes](../../../README_SERIAL_DF_SCF.md) for the outer response.
+for build options and [density fitting and SCF response](../../../README_SERIAL_DF_SCF.md)
+for the outer response.
 
 ## Diagnostics and verification
 

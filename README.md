@@ -10,23 +10,20 @@ PySCF with Auto-differentiation
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.6960749.svg)](https://doi.org/10.5281/zenodo.6960749)
 
 * [Documentation](https://fishjojo.github.io/pyscfad/index.html)
-* [Domain MP2 and DLNO-CCSD/CCSD(T): energies, forces and usage](pyscfad/dlno_stc/README.md)
 
-DLNO-STC branch
---------------
+DLNO calculations
+-----------------
 
-This checkout provides domain MP2 and DLNO-CCSD/CCSD(T) energies and forces.
-Standalone MP2 computes scalar energies without W; CC uses one W calculation
-per physical fragment with smooth LIS frames. Solvers default to deterministic,
-with stochastic solvers available explicitly.
+The `dlno-release` branch uses `pyscfad.dlno_stc` for domain MP2,
+DLNO-CCSD and DLNO-CCSD(T) energies and nuclear gradients. The solvers
+default to deterministic evaluation.
 
-Start with the [DLNO-STC user guide](pyscfad/dlno_stc/README.md) for the pipeline,
-controls and examples. See [smooth LIS and triples theory](doc/source/user_guide/smooth_lis_triples.md)
-for derivations and [SCF/DF performance notes](README_SERIAL_DF_SCF.md) for
-shared buffers, streamed pullbacks and response caches.
+* [User guide and solver controls](pyscfad/dlno_stc/README.md)
+* [Water-cluster examples](examples/dlno_stc/README_water_16.md)
+* [Smooth LIS frames, Laplace triples and response](doc/source/user_guide/smooth_lis_triples.md)
+* [Density fitting and SCF response](README_SERIAL_DF_SCF.md)
 
-For this implementation, install the current checkout (`pip install -e .`) and
-follow the [native STC build instructions](pyscfad/dlno_stc/README.md#build-and-verification).
+### Building this checkout
 
 The CPU source build requires a C/C++17 toolchain with a shared OpenMP runtime.
 Installation builds the deterministic CCSD/MP2/triples extension automatically;
@@ -42,6 +39,9 @@ python -m pip install 'pyscf>=2.14'
 python -m pip install ./pyscfadlib
 python -m pip install .
 ```
+
+See [build and verification](pyscfad/dlno_stc/README.md#build-and-verification)
+for manual builds, optional extensions and checks.
 
 On macOS, install a compiler-compatible OpenMP runtime such as Homebrew `libomp`;
 on Linux, use the runtime supplied with the selected compiler. Installed wheel

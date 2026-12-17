@@ -1,9 +1,8 @@
-# Root-owned DF, SCF and pullback performance
+# Density fitting and SCF response
 
-These notes cover SCF/DF implementation and performance. The
-[DLNO-STC user guide](pyscfad/dlno_stc/README.md) owns calculation workflows,
-solver defaults, correlation storage choices and public controls. Timings below
-refer to the recorded component studies, not current whole-calculation guarantees.
+This guide covers disk-backed density fitting (DF), memory budgets and the
+SCF reverse pass. See the [DLNO-STC user guide](pyscfad/dlno_stc/README.md)
+for solver controls and correlation storage options.
 
 ## Optional direct-to-final-layout DF construction
 
@@ -15,11 +14,8 @@ The serial benchmark and water drivers accept
 The direct builder generates and Cholesky-whitens AO-pair panels, writing them
 straight into one contiguous `j3c` dataset. Existing row readers and DF/SCF
 pullbacks use the same layout and Cholesky gauge. It eliminates the full
-temporary block tensor and subsequent assembly pass. For 64 waters with
-cc-pVTZ/cc-pVTZ-JKFIT, the new tensor occupies about 490.4 GB instead of the
-standard builder's approximately 980.9 GB peak for two tensors. This counts DF
-construction only; other calculation scratch and an existing old output file
-still take additional space.
+temporary block tensor and subsequent assembly pass. Allow extra space for
+calculation scratch and any existing destination file until the final rename.
 
 `--df-memory-mb` is a decimal-MB workspace allowance. The direct planner budgets
 the metric, two prefetched integral buffers, whitening/layout copies and a
@@ -58,34 +54,15 @@ unrelated datasets in an old destination are not retained. Ordinary exceptions
 remove the partial file and preserve the old destination. An uncatchable kill
 can leave the hidden partial file for later cleanup.
 
-The `dlno-stc` branch already contains the shared resident DF cotangent buffer,
-compact/fused out-of-core geometry contraction, low-rank SCF exchange, bounded
-response-factor caching and dense-BLAS thread helpers (commit `11ebb34b`).
-The small integration described here uses those implementations without changing
-the SCF response equation or adding the experimental OV solver.
+## Buffer and cache lifetimes
 
-## Priority changes retained
+Compatible SCF consumers accumulate into one shared CDERI cotangent. The DF
+producer consumes it once, together with any explicit cotangent. Each reverse
+pass needs its own buffer. Contributions from different auxiliary models stay
+separate.
 
-1. **Shared resident cotangent buffer.** Compatible SCF consumers accumulate
-   into one owned CDERI cotangent instead of repeatedly allocating and adding
-   full tensors. The DF producer consumes it once, including any incoming
-   explicit cotangent. In the earlier water12 benchmark, this reduced peak RSS
-   from about 18.9 to 11.5 GiB. Buffers belong to one reverse invocation; repeated
-   seeds require separate invocations.
-2. **Existing OOC streaming and compact/fused geometry.** Keep factorized J/K
-   response, bounded disk panels and on-the-fly derivative contraction. The
-   explicit staged SCF→DF benchmark already combines compatible contributions
-   before the coordinate contraction. Different auxiliary models stay separate.
-3. **Low-rank exchange, bounded occupied-factor cache and thread scopes.**
-   Low-rank exchange is already enabled for eligible SCF responses. The optional
-   occupied-factor cache is owned by one root solve. A dense-BLAS controller
-   scope avoids repeated library discovery; it does not change thread limits.
-4. **Cheap preconditioning where measured.** The existing
-   `pyscfad_scf_df_precond=False` setting skips Coulomb/Woodbury setup and
-   applications. The fixed-point equation already contains inverse orbital
-   gaps, so another gap division is unnecessary. Water12 SCF+DF time improved
-   about 5% in the study. Keep Coulomb available for systems where it improves
-   convergence or total time; fewer iterations alone are insufficient.
+The optional occupied-factor cache lasts for one SCF response solve. Its
+budget covers factors only. Allow additional memory for metrics and scratch.
 
 ## Serial and root-owned MPI STC gradients
 
@@ -107,9 +84,8 @@ shared producer. Root performs one compatible geometry/metric reverse after
 the fragment cotangents arrive. Set `PYSCFAD_STC_COMBINE_SCF_DF=0` before
 tracing to use separate geometry responses.
 
-Enable buffer registration **before tracing** `build_mf`. For this workstation,
-the water8/water12 runs used eight physical cores and these thread settings;
-water2/water4 used four native/dense threads instead:
+Enable buffer registration **before tracing** `build_mf`. The following
+example uses eight CPU threads and a 1024 MiB response cache.
 
 ```bash
 export OMP_NUM_THREADS=8 OMP_THREAD_LIMIT=8 OMP_MAX_ACTIVE_LEVELS=1
@@ -121,8 +97,8 @@ export PYSCFAD_SCF_OCCUPIED_CACHE=1
 export PYSCFAD_SCF_RESPONSE_FACTOR_CACHE_MB=1024
 ```
 
-Use the native molecular-integral path and keep the preconditioner choice in
-scope throughout the reverse, not only inside `build_mf`:
+Keep the native molecular-integral and preconditioner settings in scope
+throughout the reverse pass, including calls outside `build_mf`.
 
 ```python
 from pyscfad import config_update, dlno_stc
@@ -134,9 +110,8 @@ with (config_update("pyscfad_moleintor_opt", True),
     )
 ```
 
-`False` is already the library preconditioner default; `True` restores Coulomb.
-The cache budget covers optional factors, not mandatory metrics or scratch.
-Thread counts and memory budgets remain caller/workstation choices.
+The default `pyscfad_scf_df_precond=False` skips Coulomb preconditioning.
+Set it to `True` to enable it.
 
 **Ownership requirement:** a shared-buffer scope must reach the DF producer
 pullback. A `build_mf` callback that builds DF from its molecule naturally does
@@ -148,29 +123,11 @@ consumer→SCF→DF chain in the existing
 shared buffer intended for a later DF reverse. Standalone public VJPs outside
 an explicit scope still return explicit cotangents.
 
-## Staged OOC benchmark and workstation choice
+## Staged out-of-core gradients
 
-Externally staged OOC geometry fusion needs an explicit DF-input cotangent
-boundary: enter `pyscfad.df._ooc_cotangent.geometry_scope(df_input)`, execute the
-SCF reverse, then pass `scope.finish(df_input_bar)` to the DF producer reverse.
-This is already wired in `TEST_general/test_scf/benchmark_common/driver.py`.
-Keep `PYSCFAD_DF_OOC_CAPTURE_FACTORS=1` and `PYSCFAD_DF_OOC_COMPACT=1` for that
-staged path. Setting `OOC_COMPACT` alone does not create a finalization boundary
-inside an arbitrary public `build_mf` callback.
-
-The water benchmark launcher selects `BENCHMARK_SCF_DF_PRECOND=0`; set it to
-`1` to restore its earlier Coulomb setting. The driver records the resolved
-choice in result metadata. This benchmark switch does not change library-wide
-preconditioner defaults.
-
-## Changes deliberately excluded
-
-The exploratory OV solver and its implicit-differentiation hooks showed no
-reliable benefit. The experimental retained metric-VJP plumbing saved only a
-small fraction of the large OOC DF contraction and remains excluded. The
-supported shared-producer geometry path above is separate from those solver
-experiments.
-No claim is made that OOC DF pullback has fallen from about 20 s to 9 s.
-
-The quoted measurements are from the preceding kernel investigation. They are
-not new timing measurements of the public-driver integration.
+For a separate SCF and DF reverse pass, enter
+`pyscfad.df._ooc_cotangent.geometry_scope(df_input)`, run the SCF reverse,
+then pass `scope.finish(df_input_bar)` to the DF producer reverse.
+Set `PYSCFAD_DF_OOC_CAPTURE_FACTORS=1` and `PYSCFAD_DF_OOC_COMPACT=1`
+for this path. The scope tells the DF producer when all geometry
+contributions are available.

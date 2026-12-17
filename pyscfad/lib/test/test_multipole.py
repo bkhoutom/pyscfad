@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from pyscfad.dlno.multipole_numpy import multipole_pair_energy
+from pyscfad.lib import _multipole_numpy
 
 
 @pytest.mark.parametrize('rank', [2, 3])
@@ -209,7 +209,7 @@ def test_pair_energy_and_endpoint_gradients_match_numpy_finite_difference(order)
     left, right = _endpoint_records(order)
     value, gradients = _multipole.pair_energy_and_grad(left, right, order)
     np.testing.assert_allclose(
-        value, multipole_pair_energy(left, right, order), rtol=2e-12, atol=1e-14
+        value, _multipole_numpy.pair(left, right, order), rtol=2e-12, atol=1e-14
     )
     np.testing.assert_allclose(
         _multipole.pair_energy(left, right, order), value, rtol=2e-12, atol=1e-14
@@ -233,7 +233,7 @@ def test_pair_energy_and_endpoint_gradients_match_numpy_finite_difference(order)
                 None if item is None else item + multiple * step * delta
                 for item, delta in zip(record, direction)
             )
-            shifted[multiple] = multipole_pair_energy(*records, order)
+            shifted[multiple] = _multipole_numpy.pair(*records, order)
         fd_directional = (
             shifted[-2] - 8 * shifted[-1] + 8 * shifted[1] - shifted[2]
         ) / (12 * step)

@@ -11,8 +11,6 @@ import pytest
 
 from pyscfad import config_update, df, gto, scf
 from pyscfad.cc import dfccsd
-from pyscfad.dlno.ccsd import DLNOCCSD
-from pyscfad.dlno.domain import DLNOThresholds
 from pyscfad.lno import ccsd as lno_ccsd
 from pyscfad.lno import ccsd_t
 
@@ -368,19 +366,18 @@ def test_public_and_lazy_factor_paths_never_materialize_ovvv(monkeypatch):
         lazy_bars[1], reference[8], atol=3e-12, rtol=0.0)
 
 
-def test_factor_direct_outcore_water_dlno_gradient_high_cost(
+def test_factor_direct_outcore_water_lno_gradient_high_cost(
         tmp_path, monkeypatch):
-    """A complete one-fragment DLNO gradient retains packed ovvv.
+    """A complete one-fragment LNO gradient retains packed ovvv.
 
     The outcore CDERI activates the same backward-replay boundary used by
-    production fragment calculations.  Zero thresholds and full domains make
-    the one-fragment result directly comparable to canonical DF-CCSD(T).
+    production fragment calculations. Projecting onto all occupied orbitals
+    at zero thresholds gives the canonical DF-CCSD(T) limit.
     """
     mol = gto.Mole(
         atom="O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587",
         basis="sto-3g",
         verbose=0,
-        max_memory=1000,
     )
     mol.build(trace_exp=False, trace_ctr_coeff=False)
     cderi_path = tmp_path / 'water-cderi.h5'
@@ -395,6 +392,13 @@ def test_factor_direct_outcore_water_dlno_gradient_high_cost(
         mf.conv_tol_grad = 1e-10
         mf.kernel()
         return mf
+
+    def fragment_energy(mol_):
+        mf = build_mf(mol_)
+        cc = lno_ccsd.LNOCCSD_T(mf, thresh=0.0)
+        cc.kernel(frag_lolist=[list(range(cc.nocc))],
+                  orbloc=mf.mo_coeff[:, :cc.nocc])
+        return mf.e_tot + cc.e_corr
 
     def canonical_energy(mol_):
         mf = build_mf(mol_)
@@ -421,30 +425,13 @@ def test_factor_direct_outcore_water_dlno_gradient_high_cost(
         lambda *args, **kwargs: (_ for _ in ()).throw(
             AssertionError('LNO triples constructed global vvop')),
     )
-    thresholds = DLNOThresholds(
-        pao_norm=1e-10,
-        domain_pao=0.0,
-        ed_pao=0.0,
-        occupied_weight=1e-12,
-        pair_energy=0.0,
-    )
-
     with (
         config_update('pyscfad_moleintor_opt', True),
         config_update('pyscfad_scf_implicit_diff', True),
         config_update('pyscfad_scf_first_order_custom', False),
         config_update('pyscfad_ccsd_implicit_diff', True),
     ):
-        local_energy, local_bar = DLNOCCSD.value_and_grad(
-            mol,
-            build_mf=build_mf,
-            thresholds=thresholds,
-            pair_energy_model='all',
-            force_full_domains=True,
-            thresh_occ=0.0,
-            thresh_vir=0.0,
-            ccsd_t=True,
-        )
+        local_energy, local_bar = jax.value_and_grad(fragment_energy)(mol)
         canonical_value, canonical_bar = jax.value_and_grad(
             canonical_energy)(mol)
 

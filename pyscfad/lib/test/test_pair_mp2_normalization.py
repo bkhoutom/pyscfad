@@ -3,7 +3,7 @@ import jax
 import numpy as np
 from pyscf import gto, scf, mp, ao2mo
 from pyscfad.lib._multipole import transition_moments, pair_energy
-from pyscfad.dlno.multipole_numpy import multipole_pair_energy
+from pyscfad.lib import _multipole_numpy
 
 
 def test_distant_pair_matches_full_spin_pyscf_mp2_and_radial_response():
@@ -40,7 +40,7 @@ def test_distant_pair_matches_full_spin_pyscf_mp2_and_radial_response():
         endpoints.append((center[0], mu[0], hf.mo_energy[1:]-hf.mo_energy[0], theta[0], omega[0]))
     actual = pair_energy(*endpoints, 4)
     np.testing.assert_allclose(actual, exact, rtol=1e-11, atol=1e-20)
-    np.testing.assert_allclose(multipole_pair_energy(*endpoints, 4), exact, rtol=1e-11, atol=1e-20)
+    np.testing.assert_allclose(_multipole_numpy.pair(*endpoints, 4), exact, rtol=1e-11, atol=1e-20)
     # This s/p basis has only dipole transitions at long range: E ~ R^-6.
     def radial(r):
         right = (endpoints[1][0].at[2].set(r),) + endpoints[1][1:]
@@ -49,9 +49,10 @@ def test_distant_pair_matches_full_spin_pyscf_mp2_and_radial_response():
                                rtol=1e-10, atol=1e-20)
 
 
-def test_halved_cutoff_preserves_screening_and_api_defaults():
-    from pyscfad.dlno.domain import DLNOThresholds
-    from pyscfad.dlno_stc._selection import BoysDomainThresholds
-    assert DLNOThresholds().pair_energy == BoysDomainThresholds().pair_energy == 7.5e-6
+def test_boys_pair_cutoff_preserves_screening():
+    from pyscfad.dlno_stc import BoysDomainThresholds
+
+    cutoff = BoysDomainThresholds().pair_energy
+    assert cutoff == 5e-6
     old_scores = -np.array([0., 0.9e-5, 1.e-5, 1.1e-5, 1.e-3])
-    np.testing.assert_array_equal(abs(old_scores/2) > 5e-6, abs(old_scores) > 1e-5)
+    np.testing.assert_array_equal(abs(old_scores/2) > cutoff, abs(old_scores) > 1e-5)

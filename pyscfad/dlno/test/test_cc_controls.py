@@ -6,10 +6,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from pyscfad.dlno import _native_w, ccsd, numerical_hessian
+from pyscfad.dlno import _native_mp2, ccsd, numerical_hessian
 from pyscfad.dlno._ccsd_checkpoint import restore_progress, save_progress
 from pyscfad.dlno._checkpoint import RestartManager
-from pyscfad.dlno._domain import BoysEDFrame
+from pyscfad.dlno._solver_inputs import host_inputs
+from pyscfad.dlno.domain_orbitals import BoysEDFrame
 
 
 @pytest.mark.parametrize('options', [
@@ -76,7 +77,7 @@ def test_hessian_requires_deterministic_total_energy():
         numerical_hessian._options({'cc_solver': 'stc'})
 
 
-@pytest.mark.skipif(not _native_w.available(), reason='requires native W matrices')
+@pytest.mark.skipif(not _native_mp2.available(), reason='requires native W matrices')
 def test_two_fragment_response_uses_one_preparation_pullback(monkeypatch):
     """Differentiate native W and two model fragment corrections together."""
     factors = jnp.arange(24).reshape(4, 2, 3) / 100.
@@ -99,7 +100,7 @@ def test_two_fragment_response_uses_one_preparation_pullback(monkeypatch):
             pullbacks.append(True)
             return reverse(bars)
 
-        return blocks, ccsd.backend.host_inputs(blocks), pullback, frame
+        return blocks, host_inputs(blocks), pullback, frame
 
     def correction(mf, common, static, index, matrices, group, *, frame, **options):
         assert options['vvvv_direct']
@@ -108,7 +109,7 @@ def test_two_fragment_response_uses_one_preparation_pullback(monkeypatch):
         triples = .01 * common * jnp.sum(frame.occupied_coeff * frame.virtual_coeff)
         return (mp2, cc, triples), {}
 
-    monkeypatch.setattr(ccsd.driver, '_prepare', prepare)
+    monkeypatch.setattr(ccsd.domain_mp2, '_prepare', prepare)
     monkeypatch.setattr(ccsd, '_group_cc_fragments', lambda *_: ((0, (0,)), (1, (1,))))
     monkeypatch.setattr(ccsd, '_solve_fragment', correction)
 

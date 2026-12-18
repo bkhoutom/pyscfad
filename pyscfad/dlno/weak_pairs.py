@@ -1,50 +1,31 @@
-"""Boys multipole screening and directed weak-pair completion.
+"""Multipole endpoints and directed weak-pair energy and response.
 
-Concrete weak algebra uses explicit NumPy/SciPy forward and reverse kernels;
-JAX is used only for shared molecular producers and pytree bookkeeping.
-Fixed primary-screen reconstruction uses each singleton Boys target.
-Weak pairs accumulate compact endpoint
-cotangents before replaying each endpoint response once; no native DLNO
-module is imported by this implementation.
+NumPy and SciPy evaluate the primary spaces and explicit pullbacks. Weak
+pairs accumulate compact endpoint cotangents before replaying the response
+once per endpoint. JAX handles shared molecular quantities and pytrees.
 """
-import gc
 from collections import Counter
-from types import SimpleNamespace
+from dataclasses import replace
 from functools import partial
+import gc
 from typing import NamedTuple
 
 import jax
 import numpy as np
 import scipy.linalg as scipy_linalg
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import connected_components
 
+from pyscfad.lib import _multipole_numpy
+from pyscfad.lib._cartesian_moments import cartesian_components
+from pyscfad.lib._compilation_cache import configure_compilation_cache
+from pyscfad.lib._multipole import endpoint_matches_reference, crop_endpoint_cotangent
+from pyscfad.lib._threading import blas_threads
+from pyscfad.lno.lno_base import SEMICANONICAL_DEG_THRESH
 from pyscfad.lno.tools import fake_mol_by_atom
 from pyscfad.tools import resource_profile
-from pyscfad.lib._compilation_cache import configure_compilation_cache
-from pyscfad.lib._threading import blas_threads
-from pyscfad.lib._multipole import endpoint_matches_reference, crop_endpoint_cotangent
-from pyscfad.lib import _multipole_numpy
-from . import _weak_numpy
-from pyscfad.lib._cartesian_moments import cartesian_components
+
+from ._selection import FixedPAOSubspaceSelection, _PAO_ORTH_THRESHOLD
 
 _MOMENT_SLAB_BYTES = 32 * 1024**2
-
-
-def pad_endpoint(endpoint):
-    """Concrete endpoints need no padding or shape-specific compilation."""
-    _weak_numpy.require_supported(endpoint)
-    return jax.tree.map(np.asarray, endpoint)
-
-
-def _multipole_pair_energy(left, right, order):
-    _weak_numpy.require_supported(left, right)
-    return _multipole_numpy.pair(left, right, order)
-
-
-def pair_energy_and_grad(left, right, order):
-    _weak_numpy.require_supported(left, right)
-    return _multipole_numpy.pair(left, right, order, with_grad=True)
 
 
 class WeakScreen(NamedTuple):
@@ -77,19 +58,353 @@ class _WeakProductsPullback(NamedTuple):
     shapes: object
 
 
+def _host_require_supported(*trees):
+    """Weak-pair APIs accept concrete real float64 inputs and explicit VJPs."""
+    for tree in trees:
+        for value in jax.tree.leaves(tree):
+            if isinstance(value, jax.core.Tracer):
+                raise TypeError('Weak pairs use an explicit NumPy/SciPy pullback; '
+                                'call weak_pair_energy_and_grad instead of JAX AD')
+            dtype = getattr(value, 'dtype', None)
+            if dtype is not None and np.dtype(dtype).kind in 'fc' and dtype != np.float64:
+                raise TypeError('Weak pairs require real float64 inputs')
+
+
+def _host_zeros(tree):
+    return jax.tree.map(np.zeros_like, tree)
+
+
+def _host_sym(x):
+    return (x + x.T) * .5
+
+
+def _host_keep(values, threshold):
+    if not np.isfinite(values).all():
+        raise RuntimeError('nonfinite primary-space selection spectrum')
+    return np.flatnonzero(values > threshold).astype(np.int32)
+
+
+def _host_eigh(matrix, deg_thresh=1e-9):
+    """Match the existing symmetric generalized-eigh response at B=I."""
+    if not len(matrix):
+        return (np.zeros(0, dtype=matrix.dtype), np.zeros_like(matrix)), lambda eb, ub: np.zeros_like(matrix)
+    values, vectors = scipy_linalg.eigh(_host_sym(matrix), np.eye(len(matrix)), driver='gvd',
+                                  check_finite=False)
+    def pullback(values_bar, vectors_bar):
+        gaps = values[None, :] - values[:, None]
+        factor = np.zeros_like(gaps)
+        np.divide(1., gaps, out=factor, where=np.abs(gaps) > deg_thresh)
+        inner = factor * (vectors.T @ vectors_bar)
+        inner[np.diag_indices_from(inner)] += values_bar
+        return _host_sym(vectors @ inner @ vectors.T)
+    return (values, vectors), pullback
+
+
+def _host_normalize(coeff, overlap):
+    """C (chol(sym(C.T S C)))**-T, with its complete metric response."""
+    metric = _host_sym(coeff.T @ overlap @ coeff)
+    lower = scipy_linalg.cholesky(metric, lower=True, check_finite=False)
+    value = scipy_linalg.solve_triangular(lower, coeff.T, lower=True, check_finite=False).T
+    def pullback(bar):
+        cbar = scipy_linalg.solve_triangular(lower.T, bar.T, lower=False, check_finite=False).T
+        lbar = -cbar.T @ value
+        phi = np.tril(lower.T @ lbar)
+        phi[np.diag_indices_from(phi)] *= .5
+        gbar = scipy_linalg.solve_triangular(lower.T, _host_sym(phi), lower=False, check_finite=False)
+        gbar = scipy_linalg.solve_triangular(lower.T, gbar.T, lower=False, check_finite=False).T
+        cbar += overlap @ coeff @ gbar.T + overlap.T @ coeff @ gbar
+        return cbar, coeff @ gbar @ coeff.T
+    return value, pullback
+
+
+def _host_metric_space(coeff, overlap, threshold, keep=None):
+    """Select ranks concretely, then retain only the selected-span reverse."""
+    if coeff.shape[1] == 0:
+        return coeff, lambda bar: (np.zeros_like(coeff), np.zeros_like(overlap)), np.empty(0, int)
+    if keep is None or not np.array_equal(keep, np.arange(coeff.shape[1])):
+        (values, vectors), eig_pb = _host_eigh(coeff.T @ overlap @ coeff)
+        labels = _host_keep(values, threshold) if keep is None else np.asarray(keep)
+    else:
+        labels = np.asarray(keep)
+    if not len(labels):
+        return coeff[:, :0], lambda bar: (np.zeros_like(coeff), np.zeros_like(overlap)), labels
+    if np.array_equal(labels, np.arange(coeff.shape[1])):
+        value, pb = _host_normalize(coeff, overlap)
+        return value, pb, labels
+    rotation = vectors[:, labels]
+    value, norm_pb = _host_normalize(coeff @ rotation, overlap)
+    def pullback(bar):
+        retained_bar, sbar = norm_pb(bar)
+        vbar = np.zeros_like(vectors)
+        vbar[:, labels] = coeff.T @ retained_bar
+        gbar = eig_pb(np.zeros_like(values), vbar)
+        cbar = retained_bar @ rotation.T + overlap @ coeff @ gbar.T + overlap.T @ coeff @ gbar
+        return cbar, sbar + coeff @ gbar @ coeff.T
+    return value, pullback, labels
+
+
+def _host_project_out(occupied, candidate, overlap):
+    projection = occupied.T @ overlap @ candidate
+    result = candidate - occupied @ projection
+    def pullback(bar):
+        pbar = -occupied.T @ bar
+        return (-bar @ projection.T + overlap @ candidate @ pbar.T,
+                bar + overlap.T @ occupied @ pbar,
+                occupied @ pbar @ candidate.T)
+    return result, pullback
+
+
+def _host_products(common, cached=None):
+    """Shared S@PAO, PAO Gram and S@target products, with one host reverse."""
+    _host_require_supported(common)
+    s, p = np.asarray(common.s1e), np.asarray(common.pao_coeff)
+    targets = tuple(np.asarray(x.iao_coeff) for x in common.fragment_occupied_data)
+    combined = np.concatenate(targets, axis=1) if targets else None
+    offsets = np.cumsum([x.shape[1] for x in targets[:-1]])
+    if cached is None:
+        sp = s @ p
+        occupied = tuple(np.split(s @ combined, offsets, axis=1)) if targets else ()
+        value = _WeakScreenProducts((p.T @ sp, sp), occupied)
+    else:
+        value = jax.tree.map(np.asarray, cached)
+        sp = value.pao[1]
+    def pullback(bar):
+        (gbar, spbar), target_bars = bar
+        zbar = p @ gbar + spbar
+        pbar = sp @ gbar.T + s.T @ zbar
+        sbar = zbar @ p.T
+        target_result = ()
+        if targets:
+            combined_bar = np.concatenate(target_bars, axis=1)
+            sbar += combined_bar @ combined.T
+            target_result = tuple(np.split(s.T @ combined_bar, offsets, axis=1))
+        common_bar = _host_zeros(common)
+        target_tree = tuple(x._replace(iao_coeff=b) for x, b in
+                            zip(common_bar.fragment_occupied_data, target_result))
+        return (common_bar._replace(s1e=sbar, pao_coeff=pbar, fragment_occupied_data=target_tree),)
+    shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), value)
+    return value, _WeakProductsPullback(pullback, shapes)
+
+
+def _host_preprojection(common, product_values, *, columns, support, ao,
+                  thresholds=None, selection=None, completeness_threshold=None):
+    """Build or replay fixed PAO labels using shared products and local blocks."""
+    _host_require_supported(common)
+    s, p = np.asarray(common.s1e), np.asarray(common.pao_coeff)
+    gram_all, sp = map(np.asarray, product_values)
+    columns, support, ao = map(np.asarray, (columns, support, ao))
+    gram = _host_sym(gram_all[np.ix_(columns, columns)])
+    (e, u), gram_pb = _host_eigh(gram, _PAO_ORTH_THRESHOLD)
+    canonical = _host_keep(e, _PAO_ORTH_THRESHOLD) if selection is None else selection.canonical_keep
+    empty = np.empty(0, dtype=np.int32)
+    def empty_pb(bar):
+        return _host_zeros(common), (np.zeros_like(gram_all), np.zeros_like(sp))
+    if not len(canonical):
+        return np.zeros((len(ao), 0)), empty_pb, (canonical, empty, empty)
+    transform, norm_pb = _host_normalize(u[:, canonical], gram)
+    a = sp[np.ix_(support, columns)]
+    rhs = a @ transform
+    ss = s[np.ix_(support, support)]
+    lu = scipy_linalg.lu_factor(ss, check_finite=False)
+    projected = scipy_linalg.lu_solve(lu, rhs, check_finite=False)
+    (e2, rotation_all), overlap_pb = _host_eigh(rhs.T @ projected, _PAO_ORTH_THRESHOLD)
+    overlap_keep = _host_keep(e2, thresholds.domain_pao) if selection is None else selection.overlap_keep
+    if not len(overlap_keep):
+        return np.zeros((len(ao), 0)), empty_pb, (canonical, overlap_keep, empty)
+    rotation = rotation_all[:, overlap_keep]
+    same = np.array_equal(support, ao)
+    full = selection is not None and np.array_equal(ao, np.arange(len(s)))
+    rep = sp[np.ix_(ao, columns)]
+    rep_lu = None
+    if full:
+        candidate = p[:, columns] @ (transform @ rotation)
+    elif same:
+        candidate = projected @ rotation
+        candidate_rhs = rhs @ rotation
+    else:
+        candidate_rhs = rep @ (transform @ rotation)
+        rep_lu = scipy_linalg.lu_factor(s[np.ix_(ao, ao)], check_finite=False)
+        candidate = scipy_linalg.lu_solve(rep_lu, candidate_rhs, check_finite=False)
+    if selection is None:
+        threshold = thresholds.bp_pao if completeness_threshold is None else completeness_threshold
+        complete = _host_keep(np.sum(candidate * candidate_rhs, axis=0), threshold)
+    else:
+        complete = selection.completeness_keep
+    value = candidate[:, complete]
+    def pullback(bar):
+        candidate_bar = np.zeros_like(candidate)
+        candidate_bar[:, complete] = bar
+        common_bar = _host_zeros(common)
+        gbar_all, spbar = np.zeros_like(gram_all), np.zeros_like(sp)
+        sbar, pbar = common_bar.s1e, common_bar.pao_coeff
+        projected_bar = np.zeros_like(projected)
+        if full:
+            pbar[:, columns] += candidate_bar @ (transform @ rotation).T
+            tbar = p[:, columns].T @ candidate_bar @ rotation.T
+            rbar = transform.T @ p[:, columns].T @ candidate_bar
+        elif same:
+            projected_bar += candidate_bar @ rotation.T
+            rbar = projected.T @ candidate_bar
+            tbar = np.zeros_like(transform)
+        else:
+            rb = scipy_linalg.lu_solve(rep_lu, candidate_bar, trans=1, check_finite=False)
+            sbar[np.ix_(ao, ao)] -= rb @ candidate.T
+            spbar[np.ix_(ao, columns)] += rb @ (transform @ rotation).T
+            tbar = rep.T @ rb @ rotation.T
+            rbar = transform.T @ rep.T @ rb
+        rbar_all = np.zeros_like(rotation_all)
+        rbar_all[:, overlap_keep] = rbar
+        hbar = overlap_pb(np.zeros_like(e2), rbar_all)
+        rhs_bar = projected @ hbar.T
+        projected_bar += rhs @ hbar
+        pb = scipy_linalg.lu_solve(lu, projected_bar, trans=1, check_finite=False)
+        rhs_bar += pb
+        sbar[np.ix_(support, support)] -= pb @ projected.T
+        spbar[np.ix_(support, columns)] += rhs_bar @ transform.T
+        tbar += a.T @ rhs_bar
+        uk_bar, gbar = norm_pb(tbar)
+        ubar = np.zeros_like(u)
+        ubar[:, canonical] = uk_bar
+        gbar += gram_pb(np.zeros_like(e), ubar)
+        gbar_all[np.ix_(columns, columns)] = _host_sym(gbar)
+        return common_bar, (gbar_all, spbar)
+    return value, pullback, (canonical, overlap_keep, complete)
+
+
+def _host_target(common, candidate, occupied_rhs, *, ao, thresholds, index,
+           norm_keep=None, span_keep=None, metric_keep=None):
+    """Projected target, PAO complement and full semicanonical screen VJP."""
+    _host_require_supported(common)
+    s = np.asarray(common.s1e)[np.ix_(ao, ao)]
+    f = np.asarray(common.fock)[np.ix_(ao, ao)]
+    candidate, occupied_rhs = map(np.asarray, (candidate, occupied_rhs))
+    lu = scipy_linalg.lu_factor(s, check_finite=False)
+    projected = scipy_linalg.lu_solve(lu, occupied_rhs[ao], check_finite=False)
+    norm2 = np.sum(projected * (s @ projected), axis=0)
+    keep = _host_keep(norm2, thresholds.metric_rank)
+    if norm_keep is not None and (not np.array_equal(keep, norm_keep) or len(keep) != 1):
+        raise RuntimeError('Boys screening target rank changed; rebuild domains')
+    if not len(keep):
+        return None, None, (keep, np.empty(0, int), np.empty(0, int))
+    occupied = projected[:, keep] / np.sqrt(norm2[keep])
+    span, span_pb, span_labels = _host_metric_space(occupied, s, thresholds.metric_rank, span_keep)
+    complement, complement_pb = _host_project_out(span, candidate, s)
+    if metric_keep is not None:
+        current = _host_keep(scipy_linalg.eigvalsh(_host_sym(complement.T @ s @ complement)), thresholds.metric_rank)
+        if not np.array_equal(current, metric_keep):
+            raise RuntimeError('Boys virtual ED metric rank changed; rebuild domains')
+    virtual, metric_pb, metric_labels = _host_metric_space(complement, s, thresholds.metric_rank, metric_keep)
+    if not virtual.shape[1] and metric_keep is None:
+        return None, None, (keep, span_labels, metric_labels)
+    eo = np.sum(occupied * (f @ occupied), axis=0)
+    if virtual.shape[1] == 1:
+        ev, rotation = np.diag(virtual.T @ f @ virtual), np.eye(1)
+        def fock_pb(ebar, ubar):
+            return np.diag(ebar)
+    else:
+        (ev, rotation), fock_pb = _host_eigh(virtual.T @ f @ virtual, SEMICANONICAL_DEG_THRESH)
+    value = WeakScreen(eo, occupied, ev, virtual @ rotation)
+    gaps = ev[:, None] - eo
+    if not np.isfinite(gaps).all() or np.any(gaps <= 0):
+        raise RuntimeError(f'Boys target {index} has invalid screening denominators')
+    def pullback(bar):
+        eo_bar, co_bar, ev_bar, cv_bar = map(np.asarray, bar)
+        hbar = fock_pb(ev_bar, virtual.T @ cv_bar)
+        vbar = cv_bar @ rotation.T + f @ virtual @ hbar.T + f.T @ virtual @ hbar
+        fbar = virtual @ hbar @ virtual.T + (occupied * eo_bar) @ occupied.T
+        cbar = co_bar + ((f + f.T) @ occupied) * eo_bar
+        complement_bar, sbar = metric_pb(vbar)
+        span_bar, candidate_bar, ds = complement_pb(complement_bar)
+        sbar += ds
+        dc, ds = span_pb(span_bar)
+        cbar += dc; sbar += ds
+        original = projected[:, keep]
+        nbar = -.5 * np.sum(cbar * original, axis=0) / norm2[keep]**1.5
+        projected_bar = np.zeros_like(projected)
+        projected_bar[:, keep] = cbar / np.sqrt(norm2[keep]) + ((s+s.T) @ original) * nbar
+        sbar += (original * nbar) @ original.T
+        rhs_bar = np.zeros_like(occupied_rhs)
+        rhs_bar[ao] = scipy_linalg.lu_solve(lu, projected_bar, trans=1, check_finite=False)
+        sbar -= rhs_bar[ao] @ projected.T
+        common_bar = _host_zeros(common)
+        common_bar.s1e[np.ix_(ao, ao)] += sbar
+        common_bar.fock[np.ix_(ao, ao)] += fbar
+        return common_bar, candidate_bar, rhs_bar
+    return value, pullback, (keep, span_labels, metric_labels)
+
+
+def _host_fixed_preprojection(common, product_values, fragment):
+    selection = fragment.weak_virtual
+    return _host_preprojection(common, product_values, columns=selection.parent_columns,
+        support=selection.support_ao_indices, ao=fragment.primary_ao_indices, selection=selection)[:2]
+
+
+def _host_fixed_target(common, candidate, rhs, fragment, thresholds, index):
+    return _host_target(common, candidate, rhs, ao=fragment.primary_ao_indices,
+        thresholds=thresholds, index=index, norm_keep=fragment.weak_occ_norm_keep,
+        span_keep=fragment.weak_occ_span_metric_keep,
+        metric_keep=fragment.weak_virtual.metric_keep)[:2]
+
+
+def _host_fixed_screen(common, static, index, *, candidate=None, rhs=None):
+    """Standalone endpoint response; only selected PAO parents are multiplied."""
+    _host_require_supported(common)
+    fragment = static.fragments[index]
+    s = np.asarray(common.s1e)
+    target_index = fragment.fragment_index
+    occupied = np.asarray(common.fragment_occupied_data[target_index].iao_coeff)
+    if rhs is None:
+        rhs = s @ occupied
+    if candidate is not None:
+        return _host_fixed_target(common, np.asarray(candidate), np.asarray(rhs), fragment, static.thresholds, index)
+    columns = fragment.weak_virtual.parent_columns
+    p = np.asarray(common.pao_coeff)[:, columns]
+    sp = s @ p
+    restricted = common._replace(pao_coeff=p)
+    selection = replace(fragment.weak_virtual, parent_columns=np.arange(len(columns)))
+    candidate, pre_pb, _ = _host_preprojection(restricted, (p.T @ sp, sp),
+        columns=selection.parent_columns, support=selection.support_ao_indices,
+        ao=fragment.primary_ao_indices, selection=selection)
+    value, target_pb = _host_fixed_target(common, candidate, np.asarray(rhs), fragment, static.thresholds, index)
+    def pullback(bar):
+        result, candidate_bar, rhs_bar = target_pb(bar)
+        pre_bar, (gram_bar, sp_bar) = pre_pb(candidate_bar)
+        zbar = p @ gram_bar + sp_bar
+        result.s1e[:] += pre_bar.s1e + zbar @ p.T + rhs_bar @ occupied.T
+        result.pao_coeff[:, columns] += pre_bar.pao_coeff + sp @ gram_bar.T + s.T @ zbar
+        result.fragment_occupied_data[target_index].iao_coeff[:] += s.T @ rhs_bar
+        return (result,)
+    return value, pullback
+
+
+def pad_endpoint(endpoint):
+    """Concrete endpoints need no padding or shape-specific compilation."""
+    _host_require_supported(endpoint)
+    return jax.tree.map(np.asarray, endpoint)
+
+
+def _multipole_pair_energy(left, right, order):
+    _host_require_supported(left, right)
+    return _multipole_numpy.pair(left, right, order)
+
+
+def pair_energy_and_grad(left, right, order):
+    _host_require_supported(left, right)
+    return _multipole_numpy.pair(left, right, order, with_grad=True)
+
+
 def _weak_screen_products(common):
     """Compute global PAO and independent target products once per invocation."""
-    return _weak_numpy.products(common)[0]
+    return _host_products(common)[0]
 
 
 def _cached_weak_screen_products(common, products):
     """Attach the exact ambient response without recomputing cached primals."""
-    return _weak_numpy.products(common, cached=products)
+    return _host_products(common, cached=products)
 
 
 def _weak_pao_preprojection_key(fragment):
     """Only identical ordered fixed labels identify the same live PAO map."""
-    from ._selection import FixedPAOSubspaceSelection
     selection = fragment.weak_virtual
     if not isinstance(selection, FixedPAOSubspaceSelection):
         return None
@@ -102,7 +417,7 @@ def _weak_pao_preprojection_key(fragment):
 def _apply_weak_screen_pullback(pullback, screen_bar, shared_pao_bars, shared_product_bars):
     """Apply a shared reverse rule once, at its last active target."""
     if isinstance(pullback, _SharedPAOPullback):
-        from .adjoint import add_cotangent
+        from .scf_response import add_cotangent
         products = pullback.products_pullback
         if products is None:
             common_bar, pao_bar = pullback.target_pullback(screen_bar)
@@ -150,7 +465,7 @@ def _fake_mol_with_traced_centers(mol, atmlst):
         # its shallow copy otherwise retains the full parent coordinate leaf.
         # Slice that leaf so JAX scatters a local-moment cotangent back to the
         # corresponding parent atoms rather than to atoms 0..len(atmlst)-1.
-        _weak_numpy.require_supported(coords)
+        _host_require_supported(coords)
         fake_mol.coords = np.asarray(coords)[np.asarray(atmlst, dtype=int)]
     return fake_mol
 
@@ -188,7 +503,7 @@ def _packed_moment_integral(fake_mol, rank, *, bra_derivative=False):
             p0, p1 = ao_loc[start], ao_loc[end]
             block = fake_mol.intor(intor, shls_slice=(start, end, 0, fake_mol.nbas))
             block = block.reshape(ncart, p1 - p0, nao)
-            _weak_numpy.require_supported(block)
+            _host_require_supported(block)
             if packed is None:
                 packed = np.empty((len(indices), nao, nao), dtype=block.dtype)
             packed[:, p0:p1] = np.asarray(block)[indices]
@@ -201,7 +516,7 @@ def _packed_moment_integral(fake_mol, rank, *, bra_derivative=False):
 
 def _origin_zero_moments(fake_mol, order):
     """Packed host AO moments; coordinate response uses the native VJP."""
-    _weak_numpy.require_supported(fake_mol)
+    _host_require_supported(fake_mol)
     return tuple(_packed_moment_integral(fake_mol, rank).reshape(
         fake_mol.nao, fake_mol.nao) if rank == 0 else
         _packed_moment_integral(fake_mol, rank) if rank <= order else None
@@ -242,7 +557,7 @@ def _origin_zero_moments_vjp(mf, atoms, order):
     raw = _origin_zero_moments(fake_mol, order)
 
     def pullback(raw_bar):
-        _weak_numpy.require_supported(raw_bar)
+        _host_require_supported(raw_bar)
 
         from pyscfad.gto._moleintor_vjp import _int1e_r0_deriv
         coords_bar = np.zeros((fake_mol.natm, 3), dtype=np.float64)
@@ -265,7 +580,7 @@ def _origin_zero_moments_vjp(mf, atoms, order):
                     coords_bar += _int1e_r0_deriv(
                         fake_mol._add_suffix(name + '_dr10'), None,
                         3 ** rank, 1, fake_mol, weight)
-        mf_bar = _weak_numpy.zeros(mf)
+        mf_bar = _host_zeros(mf)
         indices = np.arange(mf.mol.natm) if atoms is None else np.asarray(atoms, dtype=int)
         np.add.at(mf_bar.mol.coords, indices, coords_bar)
         return (mf_bar,)
@@ -295,7 +610,7 @@ def build_weak_multipole_screen(common, static, fragment_index, *, _pao_preproje
     fragment = static.fragments[int(fragment_index)]
     if fragment.weak_virtual is None:
         return None
-    return _weak_numpy.fixed_screen(common, static, int(fragment_index),
+    return _host_fixed_screen(common, static, int(fragment_index),
         candidate=_pao_preprojection, rhs=_occupied_projection_rhs)[0]
 
 
@@ -379,9 +694,9 @@ def _prepare_weak_endpoint(mf, common, static, fragment_index, *, ao_moments=Non
     moments = partial(_weak_endpoint_from_screen, static=static, fragment_index=fragment_index)
     if ao_moments is not None:
         moments = partial(moments, ao_moments=ao_moments)
-    _weak_numpy.require_supported(common)
+    _host_require_supported(common)
     if pao_preparation is None:
-        screen, screen_pullback = _weak_numpy.fixed_screen(common, static, fragment_index)
+        screen, screen_pullback = _host_fixed_screen(common, static, fragment_index)
     else:
         preprojection, preprojection_pullback = pao_preparation
         fragment = static.fragments[fragment_index]
@@ -389,7 +704,7 @@ def _prepare_weak_endpoint(mf, common, static, fragment_index, *, ao_moments=Non
             occupied_index = fragment.fragment_index
             target = np.asarray(common.fragment_occupied_data[occupied_index].iao_coeff)
             overlap = np.asarray(common.s1e)
-            screen, target_pb = _weak_numpy.fixed_target(common, preprojection,
+            screen, target_pb = _host_fixed_target(common, preprojection,
                 overlap @ target, fragment, static.thresholds, fragment_index)
             def target_pullback(bar):
                 common_bar, candidate_bar, rhs_bar = target_pb(bar)
@@ -400,7 +715,7 @@ def _prepare_weak_endpoint(mf, common, static, fragment_index, *, ao_moments=Non
             return moments(mf, screen), (screen, screen_pullback)
         products, products_pullback = products_preparation
         occupied_index = fragment.fragment_index
-        screen, target_pullback = _weak_numpy.fixed_target(common, preprojection,
+        screen, target_pullback = _host_fixed_target(common, preprojection,
             products.occupied[occupied_index], fragment, static.thresholds, fragment_index)
         screen_pullback = _SharedPAOPullback(target_pullback, preprojection_pullback,
                                              products_pullback, occupied_index)
@@ -488,7 +803,7 @@ def _forward_weak_screens(common, static, indices, *, products=None):
             configure_compilation_cache()
             products = _weak_screen_products(common)
         if key not in preprojections:
-            preprojections[key] = _weak_numpy.fixed_preprojection(common, products.pao, fragment)[0]
+            preprojections[key] = _host_fixed_preprojection(common, products.pao, fragment)[0]
         yield index, build_weak_multipole_screen(
             common, static, index, _pao_preprojection=preprojections[key],
             _occupied_projection_rhs=products.occupied[fragment.fragment_index])
@@ -521,7 +836,7 @@ def weak_pair_energy_sum(mf, common, static, *, pairs=None):
 def _grouped_weak_pullback(mf, static, endpoints, originals, linearizations,
                           endpoint_bars, bars, shared_pao_bars, shared_product_bars):
     """Replay one raw AO tape per ordered support and release it promptly."""
-    from .adjoint import add_cotangent
+    from .scf_response import add_cotangent
     supports = {}
     for index in endpoint_bars:
         atoms = tuple(int(atom) for atom in static.fragments[index].primary_atoms)
@@ -529,7 +844,7 @@ def _grouped_weak_pullback(mf, static, endpoints, originals, linearizations,
     order = static.thresholds.multipole_order
     for atoms, indices in supports.items():
         raw, raw_pullback = _origin_zero_moments_vjp(mf, atoms, max(1, order - 1))
-        raw_bar = _weak_numpy.zeros(raw)
+        raw_bar = _host_zeros(raw)
         for index in indices:
             endpoint_bar = endpoint_bars.pop(index)
             del endpoints[index]
@@ -574,12 +889,12 @@ def weak_pair_energy_and_grad(mf, common, static, *, pairs=None,
     Its ``_prepared_pairs`` transfers the screening energy and accumulated
     endpoint bars, so pair contractions are not evaluated a second time.
     """
-    from .adjoint import add_cotangent
+    from .scf_response import add_cotangent
     configure_compilation_cache()
     pairs = weak_pair_indices(static) if pairs is None else tuple(pairs)
-    _weak_numpy.require_supported(mf, common)
+    _host_require_supported(mf, common)
     xp = np
-    bars = _weak_numpy.zeros((mf, common))
+    bars = _host_zeros((mf, common))
     energy = xp.zeros((), dtype=common.s1e.dtype)
     originals, linearizations = {}, {}
     with resource_profile.section('dlno.domain.weak_prepare'):
@@ -603,7 +918,7 @@ def weak_pair_energy_and_grad(mf, common, static, *, pairs=None,
             if isinstance(value[1], _SharedPAOPullback)
             and value[1].products_pullback is not None).items()}
         endpoints = {index: pad_endpoint(value) for index, value in originals.items()}
-        zero = _weak_numpy.zeros
+        zero = _host_zeros
         endpoint_bars = {index: zero(value) for index, value in endpoints.items()}
         if resource_profile.enabled():
             jax.block_until_ready((endpoints, endpoint_bars))
@@ -658,236 +973,3 @@ def weak_pair_energy_and_grad(mf, common, static, *, pairs=None,
         # the complete weak response. Automatic collection remains enabled.
         gc.collect()
     return xp.real(energy), bars
-
-
-def _exact_boys_pair_scores(mf, common, static, *, correlation_auxbasis=None):
-    """Concrete exact classification through two labelled occupied contractions.
-
-    Project amplitudes only after canonical denominators have been applied.
-    This is the native exact screening convention (twice directed OS,
-    then combine orientations), without constructing occupied weight matrices.
-    One virtual pair is held at a time.
-    """
-    from pyscfad.mp import dfmp2
-    pt = dfmp2.MP2(mf, frozen=static.frozen)
-    eris = pt.ao2mo()
-    nocc, nvir = int(pt.nocc), int(pt.nmo - pt.nocc)
-    from ._df_basis import can_reuse_scf_df
-    if correlation_auxbasis is None or can_reuse_scf_df(mf, correlation_auxbasis):
-        lov = pt.loop_ao2mo(eris.mo_coeff, nocc, with_t2=False)
-    else:
-        from pyscfad.lno.df import get_local_Lov
-        lov = get_local_Lov(mf, eris.mo_coeff, nocc, np.arange(mf.mol.natm),
-                            integral_direct=True, correlation_auxbasis=correlation_auxbasis)
-    lov = np.asarray(lov).reshape(-1, nocc, nvir)
-    rotation = np.asarray(common.occupied_coeff).T @ np.asarray(common.s1e) @ np.asarray(common.iao_coeff)
-    rotation = rotation[:, [int(labels[0]) for labels in static.frag_lolist]]
-    energies = np.asarray(eris.mo_energy)
-    gaps = energies[:nocc, None] - energies[None, nocc:]
-    directed = np.zeros((rotation.shape[1],) * 2)
-    for a in range(nvir):
-        for b in range(nvir):
-            integrals = lov[:, :, a].T @ lov[:, :, b]
-            denominator = gaps[:, a, None] + gaps[None, :, b]
-            if np.any(np.abs(denominator) < 1e-14):
-                raise ValueError("an MP2 energy denominator is zero")
-            target_integrals = rotation.T @ integrals @ rotation
-            target_amplitudes = rotation.T @ (integrals / denominator) @ rotation
-            directed += target_integrals * target_amplitudes
-    directed *= 2
-    physical = directed + directed.T
-    np.fill_diagonal(physical, np.diag(directed))
-    return physical
-
-
-def _link_compact_domains(compact, strength, forced, strong, threshold):
-    """Promote internal pairs in place and map tagged targets to shared virtual support."""
-    # Each BP list contains distinct atom indices. The product counts shared atoms.
-    sizes = np.array([len(atoms) for atoms in compact])
-    atoms = np.concatenate(compact).astype(np.intp, copy=False)
-    incidence = csr_matrix((np.ones(atoms.size, dtype=np.int32), atoms,
-                            np.r_[0, sizes.cumsum()]),
-                           shape=(len(compact), int(atoms.max(initial=-1)) + 1))
-    _, labels = connected_components((incidence @ incidence.T) >= 2, directed=False)
-    linked_members = {}
-    for label in np.flatnonzero(np.bincount(labels) > 1):
-        members = np.flatnonzero(labels == label)
-        block = np.ix_(members, members)
-        internal = strength[block]
-        # Keep component eligibility fixed at the normal cutoff throughout a sweep.
-        if np.any((internal <= 1e-5) & ~forced[block]):
-            strong[block] |= internal > threshold / 100
-            for member in members:
-                linked_members[member] = members
-    return linked_members
-
-
-class _PairScreen(NamedTuple):
-    pair_energy: np.ndarray
-    weak_energy: np.ndarray
-    forced: np.ndarray
-    strong_pairs: np.ndarray  # symmetric, before target grouping
-    domain_mask: np.ndarray   # directed, after target grouping
-    linked_members: dict
-
-
-def _screen_pair_response(endpoints, static, mask, response):
-    """Differentiate only missing shares in the final occupied domains."""
-    from .adjoint import add_cotangent
-    order = static.thresholds.multipole_order
-    selected = SimpleNamespace(strong_mask=mask, fragments=static.fragments)
-    pairs = weak_pair_indices(selected)
-    accumulated = {}
-    xp = np
-    energy = xp.zeros(())
-    with resource_profile.section('dlno.domain.screen_pair_value_and_grad'):
-        for left, right in pairs:
-            weight = weak_pair_weight(selected, left, right)
-            value, bars = pair_energy_and_grad(endpoints[left], endpoints[right], order)
-            energy += weight * value
-            for index, bar in zip((left, right), bars):
-                bar = jax.tree_util.tree_map(lambda x: weight * x, bar)
-                accumulated[index] = (bar if index not in accumulated else
-                    jax.tree_util.tree_map(add_cotangent, accumulated[index], bar))
-            jax.block_until_ready((energy, accumulated))
-    response.update(pairs=pairs, energy=xp.real(energy), endpoint_bars=accumulated)
-
-
-def screen_pairs(mf, common, static, model='multipole', full_domain=False, **kwargs):
-    """Return the pair scores, weak estimates, forced pairs and raw strong pairs."""
-    return screen_pair_domains(mf, common, static, model, full_domain, **kwargs)[:4]
-
-
-def screen_pair_domains(mf, common, static, model='multipole', full_domain=False,
-                        *, prepared_endpoints=None, _products_preparation=None, _products=None,
-                        _pair_response=None, correlation_auxbasis=None, _reference_endpoints=None,
-                        _primary_preparations=None):
-    """Classify pairs and form the membership masks used by both energies and forces.
-
-    When supplied, ``prepared_endpoints`` is cleared and filled with each
-    available endpoint and its orbital pullback from this evaluation. The
-    mapping belongs to this exact reference and is consumed by
-    :func:`weak_pair_energy_and_grad` after the final strong mask is known.
-    Private product inputs belong to the same reference: a preparation carries
-    its ambient pullback; plain products serve forward-only selection.
-    ``_reference_endpoints`` reuses compact endpoints built from that same
-    forward selection's primary spaces. It must not replace response replay.
-    ``_primary_preparations`` transfers the live primary orbital reverse rules
-    constructed during selection, avoiding a second numerical space build.
-    ``_pair_response`` receives the final weak energy and compact endpoint bars
-    from the same pair evaluations used for classification.
-    """
-    model = str(model).lower().replace('_', '-')
-    if _reference_endpoints is not None and prepared_endpoints is not None:
-        raise ValueError('reference endpoints cannot replace response replay')
-    if _primary_preparations is not None and prepared_endpoints is None:
-        raise ValueError('primary response preparations require prepared endpoints')
-    if model not in ('multipole', 'multipole-os', 'os-multipole', 'exact', 'all', 'all-strong'):
-        raise ValueError(f"unsupported Boys pair energy model {model!r}")
-    if prepared_endpoints is not None:
-        prepared_endpoints.clear()
-    if _pair_response is not None:
-        if prepared_endpoints is None:
-            raise ValueError('pair response requires prepared screening endpoints')
-        _pair_response.clear()
-        xp = np
-        _pair_response.update(pairs=(), energy=xp.zeros(()), endpoint_bars={})
-    nfrag = len(static.fragments)
-    if full_domain or static.thresholds.pair_energy <= 0 or model in ('all', 'all-strong'):
-        strong = np.ones((nfrag, nfrag), dtype=bool)
-        return _PairScreen(np.zeros((nfrag, nfrag)), np.zeros((nfrag, nfrag)),
-                           strong.copy(), strong, strong, {})
-    order = static.thresholds.multipole_order
-    if _reference_endpoints is not None:
-        if set(_reference_endpoints) != set(range(nfrag)):
-            raise ValueError('reference endpoints must cover every fragment')
-        endpoints = [_reference_endpoints[index] for index in range(nfrag)]
-    elif prepared_endpoints is None:
-        endpoints = [None] * nfrag
-        products = _products if _products_preparation is None else _products_preparation[0]
-        for index, screen in _forward_weak_screens(common, static, range(nfrag), products=products):
-            if screen is None:
-                screen = build_weak_multipole_screen(common, static, index)
-            if screen is not None:
-                endpoints[index] = pad_endpoint(_multipole_orbital_data(
-                    mf.mol, screen, static.fragments[index].primary_atoms, order))
-    else:
-        endpoints = [None] * nfrag
-        supports, pao_preparations = {}, {}
-        products_preparation = _products_preparation
-        if products_preparation is None and _products is not None:
-            products_preparation = _cached_weak_screen_products(common, _products)
-        for index, fragment in enumerate(static.fragments):
-            if fragment.weak_virtual is not None:
-                atoms = tuple(int(atom) for atom in fragment.primary_atoms)
-                supports.setdefault(atoms, []).append(index)
-        for atoms, indices in supports.items():
-            # Raw AO operators depend on the ordered support, not the target.
-            # Keep only this group's arrays; no AO reverse tape is made here.
-            fake_mol = _fake_mol_with_traced_centers(mf.mol, atoms)
-            ao_moments = _origin_zero_moments(fake_mol, max(1, order - 1))
-            for index in indices:
-                if _primary_preparations is not None and index in _primary_preparations:
-                    linearization = _primary_preparations.pop(index)
-                    endpoint = _weak_endpoint_from_screen(
-                        mf, linearization[0], static, index, ao_moments=ao_moments)
-                    prepared_endpoints[index] = endpoint, linearization
-                    endpoints[index] = pad_endpoint(endpoint)
-                    del endpoint, linearization
-                    continue
-                fragment = static.fragments[index]
-                key = _weak_pao_preprojection_key(fragment)
-                preparation = {}
-                if key is not None:
-                    if products_preparation is None:
-                        products_preparation = _weak_numpy.products(common)
-                    if key not in pao_preparations:
-                        pao_preparations[key] = _weak_numpy.fixed_preprojection(
-                            common, products_preparation[0].pao, fragment)
-                    preparation['pao_preparation'] = pao_preparations[key]
-                    preparation['products_preparation'] = products_preparation
-                prepared_endpoints[index] = _prepare_weak_endpoint(
-                    mf, common, static, index, ao_moments=ao_moments, **preparation)
-                endpoints[index] = pad_endpoint(prepared_endpoints[index][0])
-            del ao_moments, fake_mol
-        pao_preparations.clear()
-    weak = np.zeros((nfrag, nfrag))
-    forced = np.eye(nfrag, dtype=bool)
-    coordinates = np.asarray(mf.mol.atom_coords())
-    for left in range(nfrag):
-        for right in range(left):
-            atoms_left = static.frag_atmlist[left]
-            atoms_right = static.frag_atmlist[right]
-            if atoms_left is None or len(atoms_left) == 0:
-                atoms_left = static.compact_bp_domain[left]
-            if atoms_right is None or len(atoms_right) == 0:
-                atoms_right = static.compact_bp_domain[right]
-            separation = np.linalg.norm(coordinates[np.asarray(atoms_left), None, :]
-                                        - coordinates[None, np.asarray(atoms_right), :], axis=-1).min()
-            if (endpoints[left] is None or endpoints[right] is None
-                    or separation < static.thresholds.near_pair_distance):
-                forced[left, right] = forced[right, left] = True
-                continue
-            value = float(_multipole_pair_energy(endpoints[left], endpoints[right], order))
-            if not np.isfinite(value):
-                raise RuntimeError(f"nonfinite Boys screening pair estimate for targets {left}, {right}")
-            weak[left, right] = weak[right, left] = value
-    from ._df_basis import basis_kwargs
-    exact = (_exact_boys_pair_scores(mf, common, static, **basis_kwargs(correlation_auxbasis))
-             if model == 'exact' else None)
-    pair = exact if exact is not None else weak
-    strength = np.abs(pair)
-    threshold = static.thresholds.pair_energy
-    strong = (strength > threshold) | forced
-    linked_members = {}
-    if getattr(static, 'domain_link', False):
-        linked_members = _link_compact_domains(static.compact_bp_domain, strength, forced, strong, threshold)
-    strong = strong | strong.T
-    np.fill_diagonal(strong, True)
-    mask = strong
-    if getattr(static, 'boys_grouping', 'singleton') in ('atom', 'atom_singleton'):
-        from ._selection import _group_domain_mask
-        mask = _group_domain_mask(strong, static.physical_groups)
-    if _pair_response is not None:
-        _screen_pair_response(endpoints, static, mask, _pair_response)
-    return _PairScreen(pair, weak, forced, strong, mask, linked_members)

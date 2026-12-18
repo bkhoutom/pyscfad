@@ -6,8 +6,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from pyscfad.dlno import _triples_bars
-from pyscfad.dlno.smooth_triples import make_solver
+from pyscfad.dlno import ccsd_t
+from pyscfad.dlno.ccsd_t import make_solver
 from pyscfad.lno.ccsd import _ChemistsERIs
 
 
@@ -19,14 +19,14 @@ def _inputs():
 
 
 def test_tiled_accumulation_uses_only_factor_sized_integral_bars(monkeypatch):
-    monkeypatch.setattr(_triples_bars, '_TILE_BYTES', 8 * 15 * 4)
+    monkeypatch.setattr(ccsd_t, '_TILE_BYTES', 8 * 15 * 4)
     x = _inputs()
     lov, loo, lvv = x[2:5]
     rng = np.random.default_rng(13)
     gv, go, gg = (rng.normal(size=shape) for shape in
                   ((2, 3, 3, 3), (2, 3, 2, 2), (2, 3, 2, 3)))
     point = (*x[:2], gv, go, gg, *x[5:])
-    bars = _triples_bars.TriplesBars(point, x[2:5])
+    bars = ccsd_t.TriplesBars(point, x[2:5])
     assert [v.shape for v in bars.values] == [v.shape for v in x]
     bars.add(point)
     bars.add(point)
@@ -47,13 +47,13 @@ def test_cached_df_gradient_matches_independent_integral_vjp(monkeypatch):
     controls = dict(mode='deterministic')
     solver = make_solver(controls, grid, with_grad=True)
     routes = []
-    original = _triples_bars.TriplesBars.add
+    original = ccsd_t.TriplesBars.add
 
     def observe(self, point):
         routes.append(self.factors is not None)
         original(self, point)
 
-    monkeypatch.setattr(_triples_bars.TriplesBars, 'add', observe)
+    monkeypatch.setattr(ccsd_t.TriplesBars, 'add', observe)
 
     def objective(x, direct):
         t1, t2, lov, loo, lvv, fov, foo, fvv, u = x

@@ -7,8 +7,7 @@ import numpy as np
 import pytest
 
 from pyscfad import lib
-from pyscfad.dlno.mrcc_triples import run_mrcc
-from pyscfad.dlno.smooth_triples import make_solver
+from pyscfad.dlno.ccsd_t import make_solver, run_mrcc
 from pyscfad.dlno.test._triples_reference import fixture, reference
 
 

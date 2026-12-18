@@ -4,16 +4,16 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from pyscfad.dlno import controls, mrcc_triples, _native_triples as native
+from pyscfad.dlno import _solver_inputs, ccsd_t, _native_triples as native
 from pyscfad.dlno.test._triples_reference import fixture
-from pyscfad.dlno.smooth_triples import make_solver
+from pyscfad.dlno.ccsd_t import make_solver
 from pyscfad import lib
 
 
 @pytest.mark.parametrize('value', [0.5, 16, 64])
 def test_deterministic_workspace_control(value):
     supplied = {'workspace_gib': value}
-    actual = controls.normalize_triples_controls(supplied, ccsd_t=True)
+    actual = _solver_inputs.normalize_triples_controls(supplied, ccsd_t=True)
     assert actual == {'mode': 'deterministic', 'partition': 'mrcc',
                       'workspace_gib': float(value)}
     assert supplied == {'workspace_gib': value}
@@ -22,9 +22,9 @@ def test_deterministic_workspace_control(value):
 @pytest.mark.parametrize('value', [0, -1, np.nan, np.inf, True, None, 'bad'])
 def test_invalid_workspace_is_rejected(value):
     with pytest.raises(ValueError, match='workspace_gib.*finite and positive'):
-        controls.normalize_triples_controls({'workspace_gib': value}, ccsd_t=True)
+        _solver_inputs.normalize_triples_controls({'workspace_gib': value}, ccsd_t=True)
     with pytest.raises(ValueError, match='workspace_gib.*finite and positive'):
-        mrcc_triples.run_mrcc(fixture(selected=2), np.array([.37]), np.array([1.]),
+        ccsd_t.run_mrcc(fixture(selected=2), np.array([.37]), np.array([1.]),
                              with_grad=False, max_memory=2000., workspace_gib=value)
 
 
@@ -51,16 +51,16 @@ def test_native_workspace_above_16_gib_preserves_energy_and_bars(with_grad):
 
 @pytest.mark.parametrize('with_grad', [False, True])
 def test_workspace_cap_and_headroom_reach_native_without_changing_result(monkeypatch, with_grad):
-    monkeypatch.setattr(mrcc_triples, 'current_memory', lambda: (0., 0.))
+    monkeypatch.setattr(ccsd_t, 'current_memory', lambda: (0., 0.))
     inputs = fixture(selected=2)
     common = dict(with_grad=with_grad, max_memory=137438.953472)
-    baseline, expected_bars = mrcc_triples.run_mrcc(inputs, np.array([.37]),
+    baseline, expected_bars = ccsd_t.run_mrcc(inputs, np.array([.37]),
                                                  np.array([1.]), **common)
     assert baseline[1]['workspace_budget_bytes'] == 17179869184
     for cap, total_mb, expected_budget in [(64., 137438.953472, 68719476736),
                                            (64., 10., 10000000),
                                            (1e-6, 2000., 1073)]:
-        (actual, diagnostics), bars = mrcc_triples.run_mrcc(
+        (actual, diagnostics), bars = ccsd_t.run_mrcc(
             inputs, np.array([.37]), np.array([1.]), with_grad=with_grad,
             max_memory=total_mb, workspace_gib=cap)
         assert diagnostics['workspace_budget_bytes'] == expected_budget
@@ -75,14 +75,14 @@ def test_workspace_cap_and_headroom_reach_native_without_changing_result(monkeyp
 def test_old_native_module_requires_rebuild(monkeypatch):
     monkeypatch.delattr(native.cpp, 'TRIPLES_CONFIGURABLE_WORKSPACE', raising=False)
     with pytest.raises(RuntimeError, match='Rebuild.*workspace'):
-        mrcc_triples.run_mrcc(fixture(selected=2), np.array([.37]), np.array([1.]),
+        ccsd_t.run_mrcc(fixture(selected=2), np.array([.37]), np.array([1.]),
                              with_grad=False, max_memory=2000., workspace_gib=64.)
 
 
 def test_solver_forwards_workspace_control(monkeypatch):
-    monkeypatch.setattr(mrcc_triples, 'current_memory', lambda: (0., 0.))
+    monkeypatch.setattr(ccsd_t, 'current_memory', lambda: (0., 0.))
     t1, t2, gv, go, gg, fov, foo, fvv, u = fixture(selected=2)
-    options = controls.normalize_triples_controls({'workspace_gib': 64.}, ccsd_t=True)
+    options = _solver_inputs.normalize_triples_controls({'workspace_gib': 64.}, ccsd_t=True)
     solver = make_solver(options, (np.array([.37]), np.array([1.]), {}), with_grad=False)
     eris = SimpleNamespace(ovvv=lib.pack_tril(gv.reshape(12, 4, 4)).reshape(3, 4, -1),
                            ovoo=go, ovov=gg, fock=np.block([[foo, fov], [fov.T, fvv]]))
@@ -93,7 +93,7 @@ def test_solver_forwards_workspace_control(monkeypatch):
 
 
 def test_multiple_batches_and_minimum_workspace_preserve_prepared_bars(monkeypatch):
-    monkeypatch.setattr(mrcc_triples, 'current_memory', lambda: (0., 0.))
+    monkeypatch.setattr(ccsd_t, 'current_memory', lambda: (0., 0.))
     monkeypatch.delenv('PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB', raising=False)
     rng = np.random.default_rng(584)
     no, nv = 9, 2
@@ -121,7 +121,7 @@ def test_multiple_batches_and_minimum_workspace_preserve_prepared_bars(monkeypat
     # The public runner also has a partial final batch for 135 occupied blocks.
     expected_bars = engine.pullback(.37, full['cotangents'])
     for with_grad in (False, True):
-        (energy, diagnostics), bars = mrcc_triples.run_mrcc(
+        (energy, diagnostics), bars = ccsd_t.run_mrcc(
             inputs, np.array([.37]), np.array([-.2]), with_grad=with_grad, max_memory=2000.)
         assert diagnostics['occupied_block_batch_size'] == 32
         np.testing.assert_allclose(energy, full['energy'], rtol=3e-12, atol=3e-13)

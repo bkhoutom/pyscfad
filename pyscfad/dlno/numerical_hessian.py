@@ -135,7 +135,7 @@ def _solver_settings():
 
 def _molecule_settings(mol):
     from pyscf.gto.mole import NUC_MOD_OF, PTR_ZETA
-    from ._ccsd_restart_reference import _molecular_inputs
+    from ._ccsd_checkpoint import _molecular_inputs
     values = _molecular_inputs(mol)
     values['nuclear_charges'] = np.asarray(mol.atom_charges())
     values['nuclear_models'] = tuple(

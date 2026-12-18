@@ -11,25 +11,29 @@ import os
 
 import jax
 import numpy
-from pyscfad.tools import resource_profile
+from pyscf import lib
+
 from pyscfad import numpy as np
 from pyscfad.lno.ccsd import _impurity_solve_core
+from pyscfad.tools import resource_profile
 
-from . import backend, driver
-from ._profile import response as profile_response
-from ._memory import memory_calculation
-from ._cleanup import release_memory as _release_memory
+from . import domain_mp2, lis_densities, scf_response
+from ._memory import memory_calculation, release_memory as _release_memory
+from ._mp2_triples_quadrature import build_mp2_grid, build_triples_grid, resolve_mp2_grid
 from ._selection import (
-    _cc_groups,
-    build_domain_groups,
-    physical_fragments_in_group as _group_cc_fragments,
+    _cc_groups, build_domain_groups, physical_fragments_in_group as _group_cc_fragments,
 )
-from ._df_basis import (basis_kwargs, basis_identity, selection_auxbasis,
-                        validate_selection_basis)
-from .adjoint import apply_input_pullback
-from .controls import normalize_matrix_controls, normalize_triples_controls
-from ._domain import build_boys_ed_frame
-from .protocol import validate_input_cotangents
+from ._solver_inputs import (
+    normalize_matrix_controls, normalize_mp2_controls, normalize_triples_controls,
+    validate_input_cotangents,
+)
+from .domain_orbitals import build_boys_ed_frame
+from .local_df import (
+    apply_input_pullback, basis_identity, basis_kwargs, configure_cache,
+    make_compressor, normalize_tolerance, selection_auxbasis, validate_selection_basis,
+)
+from .timings import response as profile_response
+from .weak_pairs import weak_pair_energy_sum
 
 
 CC_SELECTIONS_SCHEMA_VERSION = 19
@@ -141,7 +145,6 @@ class CCSDComponents:
 
 def _cc_solver_options(cc_solver, lis_aux_svd_tol=None):
     """Validate solver choice and normalize the optional local DF cutoff."""
-    from ._aux_compress import normalize_tolerance
     if cc_solver != 'deterministic':
         raise ValueError("cc_solver must be 'deterministic'")
     tolerance = normalize_tolerance(lis_aux_svd_tol)
@@ -151,7 +154,6 @@ def _cc_solver_options(cc_solver, lis_aux_svd_tol=None):
 def _normalize_controls(baseline_controls, matrix_controls, mp2_grid=None,
                         matrix_kind='W'):
     """Resolve one MP2/density quadrature, independently of the triples grid."""
-    from .controls import resolve_mp2_grid
     grid = resolve_mp2_grid(mp2_grid)
 
     def with_grid(controls):
@@ -164,7 +166,7 @@ def _normalize_controls(baseline_controls, matrix_controls, mp2_grid=None,
                              'not baseline_controls or matrix_controls')
         return dict(controls, **grid)
 
-    baseline = driver._driver_controls(with_grid(baseline_controls))
+    baseline = normalize_mp2_controls(with_grid(baseline_controls))
     baseline.setdefault('mode', 'deterministic')
     baseline.setdefault('global_seed', 0)
     matrix = normalize_matrix_controls(
@@ -323,9 +325,8 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
         if saved_grid is None:
             raise ValueError('domain selections have no saved MP2 grid. Rebuild selections')
     else:
-        from .laplace import select_mp2_grid
         spectrum = numpy.asarray(jax.lax.stop_gradient(mf.mo_energy))
-        saved_grid, grid_diagnostics = select_mp2_grid(
+        saved_grid, grid_diagnostics = build_mp2_grid(
             spectrum[mp2_static.active_occ_indices], spectrum[mp2_static.active_vir_indices],
             grid=mp2_grid)
     baseline, matrix = _normalize_controls(baseline_controls, matrix_controls, saved_grid,
@@ -366,11 +367,11 @@ def materialize_static_selections(mf, static, *, baseline_controls=None, matrix_
     domains = static.mp2_static
     if static.selection_options is None and not domains.ed_selection_pending:
         return static
-    state = driver._initialize(mf, domains, baseline, with_grad=False,
-                               mp2_aux_svd_tol=mp2_aux_svd_tol,
-                               **basis_kwargs(correlation_auxbasis))
+    state = domain_mp2._initialize(mf, domains, baseline, with_grad=False,
+                                   mp2_aux_svd_tol=mp2_aux_svd_tol,
+                                   **basis_kwargs(correlation_auxbasis))
     if static.selection_options is None:
-        from ._ed_selection import materialize_domain_selections
+        from .domain_orbitals import materialize_domain_selections
         domains = materialize_domain_selections(mf, domains, common=state['common'])
         return replace(static, lis_static=replace(static.lis_static, mp2_static=domains))
 
@@ -410,13 +411,13 @@ def load_static_selections(checkpoint_dir, mol, *, domain_options=None,
     The calculation still validates SCF/DF/SGX, solver and implementation
     identity before restoring contributions, and rebuilds continuous response.
     """
-    from ._ccsd_restart_reference import load_selections
+    from ._ccsd_checkpoint import load_selections
     return load_selections(checkpoint_dir, mol, domain_options=domain_options,
                            selection_options=selection_options)
 
 
 def _resume_boys_options(checkpoint_dir, mf, static):
-    from ._ccsd_restart_reference import load_boys_reference
+    from ._ccsd_checkpoint import load_boys_reference
     coeff, exact = load_boys_reference(checkpoint_dir, mf, static.mp2_static,
                                        with_identity=True)
     # A restored SCF keeps the saved root without any optimizer. A caller
@@ -443,7 +444,6 @@ def _select_fragment_lis(mf, common, domains, index, group, frame, forward, *,
             internal_rank_threshold=internal_rank_threshold)
     frames = grid = None
     from .smooth import select_frame
-    from .smooth_triples import make_grid
     selections = [None] * len(_cc_groups(domains))
     selections[index] = selection
     partial_lis = LISSelections(domains, thresh_occ, thresh_vir,
@@ -480,7 +480,7 @@ def _select_fragment_lis(mf, common, domains, index, group, frame, forward, *,
                 numpy.asarray(common.fock) @ item.anchor) for item in frames]
     if frames is not None:
         with resource_profile.section('dlno.lis.fit_grid', frag=index+1):
-            grid = make_grid(*spectra, points=triples_laplace_points)
+            grid = build_triples_grid(*spectra, points=triples_laplace_points)
     return selection, frames, grid
 
 
@@ -581,7 +581,7 @@ def _solve_fragment(mf, common, static, fragment_index, matrices, group, *,
     if df_compressor is not None:
         options['df_compressor'] = df_compressor
     from .smooth import noncanonical_mp2
-    from .smooth_triples import make_solver
+    from .ccsd_t import make_solver
     options['mp2_solver'] = noncanonical_mp2
     if resource_profile.enabled():
         options['mp2_solver'] = lambda eris, projection: profile_response(
@@ -614,7 +614,6 @@ def _group_df_scope(state, static, group, *, with_grad):
             aux_atoms=representative.pao_center_atoms,
             **basis_kwargs(state.get('correlation_auxbasis'))) as shared:
         if state.get('common') is not None:
-            from ._df_inputs import configure_cache
             configure_cache(shared)
         yield shared
 
@@ -639,13 +638,13 @@ def _run_group(state, static, group, baseline_controls, matrix_controls, *,
             if with_grad:
                 state['mf_bar'].mol.coords = state['mf_bar'].mol.coords + np.asarray(coords)
                 jax.block_until_ready(state['mf_bar'].mol.coords)
-        driver.lib.logger.info(state['mf'], 'Shared local DF reverse: %s', shared.receipt)
+        lib.logger.info(state['mf'], 'Shared local DF reverse: %s', shared.receipt)
     return records
 
 
 def _prepare_cc_group(state, static, group, baseline_controls, *, with_grad):
     with resource_profile.section('dlno.cc.prepare'):
-        prepared = driver._prepare(
+        prepared = domain_mp2._prepare(
             state, static.mp2_static, group, baseline_controls, with_grad, return_frame=True)
     domains = state.pop('_prepared_domain_static', static.mp2_static)
     if domains is not static.mp2_static:
@@ -664,7 +663,7 @@ def _orbital_matrix_batch(static, fragments, frame, host, matrix_controls, *, wi
                                                numpy.asarray(frame.virtual_coeff)), axis=1))
     if getattr(lis, 'matrix_kind', 'W') == 'W':
         with resource_profile.section('dlno.cc.orbital_matrix_forward'):
-            return backend.solve_orbital_matrices(host, fragments, matrix_controls)
+            return lis_densities.solve_orbital_matrices(host, fragments, matrix_controls)
     return None
 
 
@@ -675,7 +674,8 @@ def _fragment_matrix_forward(state, static, frame, host, index, targets, matrix_
     matrix_kind = getattr(lis, 'matrix_kind', 'W')
     with resource_profile.section('dlno.cc.matrix_forward', frag=index+1):
         if forward is None:
-            solver = backend.begin_sequential_matrices if sequential else backend.solve_matrices
+            solver = (lis_densities.begin_sequential_matrices if sequential
+                      else lis_densities.solve_matrices)
             options = {'matrix_kind': matrix_kind} if matrix_kind != 'W' else {}
             forward = solver(host, {'fragment_id': index, 'target_indices': targets},
                              matrix_controls, **options)
@@ -689,7 +689,7 @@ def _fragment_matrix_forward(state, static, frame, host, index, targets, matrix_
                 selection=static.fragments[index], with_grad=with_grad)
             if with_grad:
                 rotation, rotation_tape = rotation
-            forward['virtual'] = backend.finish_sequential_virtual(forward, rotation)
+            forward['virtual'] = lis_densities.finish_sequential_virtual(forward, rotation)
     return forward, rotation_tape
 
 
@@ -742,7 +742,6 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
             solver_options = {}
             compressor = None
             if lis_aux_svd_tol:
-                from ._aux_compress import make_compressor
                 compressor = make_compressor(lis_aux_svd_tol)
                 solver_options['df_compressor'] = compressor
 
@@ -799,7 +798,7 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
             # The direct host response holds the shared frame fixed. Apply its
             # accumulated frame contribution once through preparation below.
             direct_norm = _bar_norm(mf_bar, common_bar)
-            driver._add_bars(state, mf_bar, common_bar)
+            scf_response._add_bars(state, mf_bar, common_bar)
             # These bars have been accumulated into state/frame_bars. Release
             # their separate trees and completed CC response executables before
             # the native W reverse allocates domain-sized factor buffers.
@@ -821,17 +820,17 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
                             jax.block_until_ready((block_bar, common_bar, coeff_bar))
                             selection_bars.append((common_bar, coeff_bar))
                             return numpy.asarray(block_bar)
-                        bars = backend.pullback_sequential_matrices(
+                        bars = lis_densities.pullback_sequential_matrices(
                             host, forward, energy_bar=float(domain_baseline),
                             occupied_bar=matrix_bars['occupied'], virtual_bar=matrix_bars['virtual'],
                             rotation_pullback=rotation_pullback)
                         common_bar, coeff_bar = selection_bars.pop()
                         state['common_bar'] = jax.tree.map(
-                            driver._add_cotangent, state['common_bar'], common_bar)
+                            scf_response.add_cotangent, state['common_bar'], common_bar)
                         frame_bars = (frame_bars[0] + coeff_bar, frame_bars[1])
                         del rotation_tape, rotation_pullback, common_bar, coeff_bar
                     else:
-                        bars = backend.pullback_matrices(
+                        bars = lis_densities.pullback_matrices(
                             host, forward, energy_bar=float(domain_baseline), occupied_bar=matrix_bars['occupied'],
                             virtual_bar=matrix_bars['virtual'])
                 validate_input_cotangents(bars, inputs)
@@ -879,7 +878,7 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
         gc.collect()
     if orbital_batch is not None and with_grad:
         with resource_profile.section('dlno.cc.orbital_matrix_pullback'):
-            input_bars = backend.pullback_orbital_matrices(
+            input_bars = lis_densities.pullback_orbital_matrices(
                 host, orbital_batch, orbital_bars,
                 **({'energy_bar': 0.} if getattr(static, 'baseline_kind', 'domain') == 'global' else {}))
         orbital_bars.clear()
@@ -889,7 +888,8 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
             # AD adds the coefficient bars from DF/Fock construction to the
             # explicit LIS bars before traversing the frame producer once.
             combined_pullback = lambda bars: prepare_pullback((bars, frame_bars))
-            driver._add_bars(state, *apply_input_pullback(combined_pullback, inputs, input_bars))
+            scf_response._add_bars(
+                state, *apply_input_pullback(combined_pullback, inputs, input_bars))
             del input_bars
             jax.block_until_ready((state['mf_bar'], state['common_bar']))
         release_consumed_inputs()
@@ -904,10 +904,10 @@ def _run_weak(state, static, *, with_grad, pairs=None):
     if not pairs:
         return
     if with_grad:
-        energy, bars = driver._weak_energy_and_grad(state, static.mp2_static, pairs)
-        driver._add_bars(state, *bars)
+        energy, bars = domain_mp2._weak_energy_and_grad(state, static.mp2_static, pairs)
+        scf_response._add_bars(state, *bars)
     else:
-        energy = driver.weak_pair_energy_sum(
+        energy = weak_pair_energy_sum(
             state['mf'], state['common'], static.mp2_static, pairs=pairs)
     state['energy'] = state['energy'] + energy
     state['baseline_energy'] = state.get('baseline_energy', 0.) + float(energy)
@@ -921,8 +921,7 @@ def _run_baseline(state, static, baseline, *, with_grad):
         # are excluded from the global-baseline functional.
         state.pop('_prepared_weak', None)
         state.pop('_prepared_weak_energy', None)
-        from ._global_mp2 import accumulate
-        accumulate(state, static, baseline, with_grad=with_grad)
+        domain_mp2.accumulate_global_mp2(state, static, baseline, with_grad=with_grad)
     else:
         _run_weak(state, static, with_grad=with_grad)
 
@@ -976,7 +975,7 @@ def _finish(state, static, records, *, with_grad, include_hf, return_components)
                                 tuple(sorted(records, key=lambda item: item.fragment_index)),
                                 static.lis_static.matrix_kind, state['variance'] ** .5,
                                 baseline_kind=getattr(static, 'baseline_kind', 'domain'))
-    result = driver._finish(
+    result = scf_response._finish(
         state, with_grad=with_grad, include_hf=include_hf,
         uncertainty_label='MP2 baseline standard error')
     if not with_grad and include_hf:
@@ -989,14 +988,14 @@ def _finish(state, static, records, *, with_grad, include_hf, return_components)
 def _run(initializer, worker_initializer, comm, *, checkpoint_dir, resume,
          parallel_scf_jk=True, scf_worker_initializer=None, **options):
     if comm is not None and comm.Get_size() > 1:
-        from ._mpi_ccsd import _run_mpi
+        from ._mpi import _run_cc_mpi
 
         def check_options():
             if checkpoint_dir is not None or resume:
                 raise NotImplementedError('CC progress checkpoints currently require serial execution')
 
-        driver._root_call(comm, comm.Get_rank(), check_options, 'CC checkpoint option validation')
-        return _run_mpi(initializer, worker_initializer, comm,
+        domain_mp2._root_call(comm, comm.Get_rank(), check_options, 'CC checkpoint option validation')
+        return _run_cc_mpi(initializer, worker_initializer, comm,
                         parallel_scf_jk=parallel_scf_jk,
                         scf_worker_initializer=scf_worker_initializer, **options)
     if not isinstance(options.get('vvvv_direct', False), bool):
@@ -1062,7 +1061,7 @@ def kernel(mf, static=None, *, baseline_controls=None, matrix_controls=None, mp2
     single-rank calls keep their existing behavior.
     """
     if resume and (comm is None or comm.Get_size() == 1):
-        from ._ccsd_restart_reference import prepare_resume
+        from ._ccsd_checkpoint import prepare_resume
         resume = prepare_resume(checkpoint_dir, resume)
         if resume and static is None:
             static = load_static_selections(checkpoint_dir, mf.mol)
@@ -1072,17 +1071,17 @@ def kernel(mf, static=None, *, baseline_controls=None, matrix_controls=None, mp2
         triples = normalize_triples_controls(triples_controls, ccsd_t=ccsd_t)
         selected = static
         if resume and checkpoint_dir is not None:
-            from ._ccsd_restart_reference import resume_selections
+            from ._ccsd_checkpoint import resume_selections
             selected = resume_selections(checkpoint_dir, selected)
         baseline, matrix = _validate_run(selected, baseline_controls, matrix_controls, mp2_grid)
         if any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(mf)):
             raise TypeError('DLNO CC kernel is forward-only. Use value_and_grad')
         validate_selection_basis(mf, selected, correlation_auxbasis)
         boys_options = _resume_boys_options(checkpoint_dir, mf, selected) if resume else {}
-        state = driver._initialize(mf, selected.mp2_static, baseline, with_grad=False,
-                                   mp2_aux_svd_tol=mp2_aux_svd_tol,
-                                   **boys_options,
-                                   **basis_kwargs(correlation_auxbasis))
+        state = domain_mp2._initialize(mf, selected.mp2_static, baseline, with_grad=False,
+                                       mp2_aux_svd_tol=mp2_aux_svd_tol,
+                                       **boys_options,
+                                       **basis_kwargs(correlation_auxbasis))
         state['cc_triples_controls'] = triples
         if solver_options:
             state['cc_solver_options'] = solver_options
@@ -1144,7 +1143,7 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
     responses at fixed discrete selections.
     """
     if resume and (comm is None or comm.Get_size() == 1):
-        from ._ccsd_restart_reference import prepare_resume
+        from ._ccsd_checkpoint import prepare_resume
         resume = prepare_resume(checkpoint_dir, resume)
         if resume and static is None and build_static is None:
             static = load_static_selections(checkpoint_dir, mol)
@@ -1152,7 +1151,7 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
     def initialize():
         solver_options = _cc_solver_options(cc_solver, lis_aux_svd_tol)
         triples = normalize_triples_controls(triples_controls, ccsd_t=ccsd_t)
-        driver._coordinate_only(mol)
+        scf_response._coordinate_only(mol)
         if build_static is not None:
             if static is not None:
                 raise ValueError('supply either static or build_static, not both')
@@ -1160,24 +1159,24 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
                 raise TypeError('build_static must be callable')
         else:
             _validate_run(static, baseline_controls, matrix_controls, mp2_grid)
-        local_response = driver._root_owned_scf_response(comm, parallel_scf_jk)
+        local_response = scf_response._root_owned_scf_response(comm, parallel_scf_jk)
         with resource_profile.section('dlno.domain.scf'):
-            mf, scf_pullback = driver._initialize_scf(
+            mf, scf_pullback = scf_response._initialize_scf(
                 mol, build_mf, combine_df=local_response, share_scf_data=True)
             if resource_profile.enabled():
                 jax.block_until_ready(mf)
         if local_response:
-            scf_pullback = driver._serial_scf_pullback(scf_pullback)
+            scf_pullback = scf_response._serial_scf_pullback(scf_pullback)
         selected = static
         scf_data = getattr(scf_pullback, 'scf_data', None)
         scf_data_pullback = prepared_domain = None
         if build_static is not None:
-            selected, scf_data, scf_data_pullback, prepared_domain = driver._select_domain_reference(
+            selected, scf_data, scf_data_pullback, prepared_domain = domain_mp2._select_domain_reference(
                 mf, build_static, reuse_weak=not resume,
                 scf_data=scf_data,
                 **basis_kwargs(correlation_auxbasis))
         if resume and checkpoint_dir is not None:
-            from ._ccsd_restart_reference import resume_selections
+            from ._ccsd_checkpoint import resume_selections
             selected = resume_selections(checkpoint_dir, selected)
             # Rebuild against the saved Boys anchors and quadratures. Never
             # apply stored cotangents to a newly selected orbital frame.
@@ -1185,20 +1184,20 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
         validate_selection_basis(mf, selected, correlation_auxbasis)
         baseline, matrix = _validate_run(selected, baseline_controls, matrix_controls, mp2_grid)
         boys_options = _resume_boys_options(checkpoint_dir, mf, selected) if resume else {}
-        state = driver._initialize(mf, selected.mp2_static, baseline, with_grad=True,
-                                   mp2_aux_svd_tol=mp2_aux_svd_tol,
-                                   scf_pullback=scf_pullback, scf_data=scf_data,
-                                   scf_data_pullback=scf_data_pullback,
-                                   prepared_domain=prepared_domain,
-                                   **boys_options,
-                                   **basis_kwargs(correlation_auxbasis))
+        state = domain_mp2._initialize(mf, selected.mp2_static, baseline, with_grad=True,
+                                       mp2_aux_svd_tol=mp2_aux_svd_tol,
+                                       scf_pullback=scf_pullback, scf_data=scf_data,
+                                       scf_data_pullback=scf_data_pullback,
+                                       prepared_domain=prepared_domain,
+                                       **boys_options,
+                                       **basis_kwargs(correlation_auxbasis))
         state['cc_triples_controls'] = triples
         if solver_options:
             state['cc_solver_options'] = solver_options
         return state, selected, baseline, matrix
 
     def initialize_worker(canonical):
-        driver._coordinate_only(mol)
+        scf_response._coordinate_only(mol)
         return build_mf(mol, **{name + '_init': value for name, value in canonical.items()})
 
     def initialize_scf_worker():

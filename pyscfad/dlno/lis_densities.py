@@ -1,78 +1,26 @@
 # Copyright 2026 The PySCFAD Authors
 # Licensed under the Apache License, Version 2.0 (see LICENSE).
-"""In-memory domain MP2 and matrix solvers with explicit host cotangents."""
+"""Occupied and virtual D, W and V densities for local interacting spaces.
+
+D and W share the deterministic MP2 kernels. V uses direct Coulomb Gram
+matrices. The pullbacks replay the corresponding forward calculations.
+"""
 import math
 from copy import deepcopy
 from dataclasses import dataclass, field
+from time import perf_counter
+
 import numpy as np
-from pyscfad.tools import resource_profile
+from threadpoolctl import threadpool_limits
+
 from pyscfad.lib._threading import blas_threads
-from .controls import validate_scalar_controls
-from .protocol import (ARRAY_NAMES, validate_full_inputs, validate_full_result,
-    matrix_request_fingerprint, validate_matrix_result, validate_input_cotangents)
-
-
-def _native_factor_layout(value):
-    """Recognize the validated, contiguous-in-P host factor view."""
-    return (isinstance(value, np.ndarray) and value.ndim == 3
-            and value.flags.aligned and (not value.size or all(
-                size == 1 or stride == expected
-                for size, stride, expected in zip(value.shape, value.strides, (
-                    value.itemsize, value.shape[0] * value.shape[2] * value.itemsize,
-                    value.shape[0] * value.itemsize)))))
-
-
-def host_inputs(inputs, *, native_factors=False):
-    """Transfer each preparation output once, retaining its float64 dtype."""
-    if not isinstance(inputs, dict) or set(inputs) != set(ARRAY_NAMES):
-        raise ValueError("inputs must contain exactly " + ", ".join(ARRAY_NAMES))
-    arrays = {key: (inputs[key] if key == 'B' and native_factors
-                   and _native_factor_layout(inputs[key])
-                   else np.ascontiguousarray(inputs[key])) for key in ARRAY_NAMES}
-    validate_full_inputs(arrays)
-    return arrays
-
-
-def _stream_seed(global_seed, fragment_id, stream=0):
-    for name, value in (("global_seed", global_seed), ("fragment_id", fragment_id)):
-        if (not isinstance(value, (int, np.integer))
-                or isinstance(value, (bool, np.bool_)) or value < 0):
-            raise ValueError(f"{name} must be a nonnegative integer")
-    # Keep fragment metadata independent of MPI rank and execution order.
-    state = np.random.SeedSequence([int(global_seed), int(fragment_id), int(stream)])
-    return int(state.generate_state(1, dtype=np.uint64)[0])
-
-
-def _solve_local(inputs, metadata, controls, *, with_grad, aux_offsets):
-    from . import _native_w
-
-    return _native_w.solve_selected(
-        *(inputs[key] for key in ARRAY_NAMES), tuple(metadata['target_indices']),
-        controls, aux_offsets=aux_offsets, with_grad=with_grad)
-
-
-def solve(inputs, metadata, controls, *, with_grad=True, aux_offsets=None):
-    """Solve one fragment locally; the driver distributes complete groups."""
-    if not isinstance(metadata, dict) or not isinstance(controls, dict):
-        raise ValueError("metadata and controls must be dictionaries")
-    validate_scalar_controls(controls)
-    arrays = host_inputs(inputs, native_factors=True)
-    if aux_offsets is None:
-        group_size = controls.get('auxiliary_group_size', 32)
-        if (not isinstance(group_size, (int, np.integer))
-                or isinstance(group_size, (bool, np.bool_)) or group_size <= 0):
-            raise ValueError('auxiliary_group_size must be a positive integer')
-        naux = arrays['B'].shape[0]
-        aux_offsets = np.asarray([*range(0, naux, int(group_size)), naux]
-                                 if naux else [0, 0], dtype=np.int64)
-    seed = _stream_seed(controls.get('global_seed', 0), metadata.get('fragment_id', 0))
-    result = _solve_local(arrays, metadata, dict(controls, global_seed=seed),
-                          with_grad=with_grad, aux_offsets=aux_offsets)
-    validate_full_result(result, arrays, with_grad=with_grad)
-    result['metadata'] = dict(result.get('metadata', {}), **metadata,
-                              global_seed=int(controls.get('global_seed', 0)),
-                              effective_seed=seed, cotangent_seed=1.0)
-    return result
+from pyscfad.tools import resource_profile
+from ._solver_inputs import (
+    ARRAY_NAMES, _matrix_aux_offsets, _matrix_targets, _stream_seed,
+    check_solver_memory, estimate_matrix_memory, host_inputs, matrix_request_fingerprint,
+    normalize_matrix_controls, validate_full_inputs, validate_input_cotangents,
+    validate_matrix_result,
+)
 
 
 @dataclass(frozen=True)
@@ -93,38 +41,11 @@ def _matrix_kernel_version(extension):
 
 
 def _matrix_extension(settings, matrix_kind='W'):
-    from . import _native_w
+    from . import _native_mp2
 
     if settings.get('mode', 'deterministic') != 'deterministic':
         raise ValueError('matrix mode must be deterministic')
-    return _native_w
-
-
-def _matrix_targets(metadata, nocc):
-    if not isinstance(metadata, dict):
-        raise ValueError("matrix metadata must be a dictionary")
-    targets = metadata.get("target_indices")
-    if not isinstance(targets, (tuple, list)) or not targets:
-        raise ValueError("target_indices must be a nonempty ordered list or tuple")
-    if any(not isinstance(i, (int, np.integer)) or isinstance(i, (bool, np.bool_))
-           or i < 0 or i >= nocc for i in targets):
-        raise ValueError("invalid selected occupied index")
-    if len(set(targets)) != len(targets):
-        raise ValueError("target_indices must be distinct")
-    return tuple(int(i) for i in targets)
-
-
-def _matrix_aux_offsets(naux, offsets, group_size):
-    if offsets is None:
-        offsets = [*range(0, naux, group_size), naux] if naux else [0, 0]
-    offsets = np.asarray(offsets)
-    if (offsets.ndim != 1 or offsets.dtype.kind not in "iu" or len(offsets) < 2
-            or offsets[0] != 0 or offsets[-1] != naux
-            or np.any(offsets[1:] < offsets[:-1])):
-        raise ValueError("aux_offsets must be nondecreasing integers spanning [0,naux]")
-    saved = np.array(offsets, dtype=np.int64, copy=True)
-    saved.flags.writeable = False
-    return saved
+    return _native_mp2
 
 
 def _matrix_batch_controls(settings, seed):
@@ -140,7 +61,6 @@ def _check_matrix_memory(inputs, ntarget, settings, offsets, *,
                          output_count=1):
     """Check each staged call against current residency before tensor copies."""
     from ._memory import observe_memory
-    from .controls import estimate_matrix_memory, check_solver_memory
 
     naux, nocc, nvir = inputs["B"].shape
     estimate = estimate_matrix_memory(naux, nocc, nvir, ntarget, settings,
@@ -183,11 +103,8 @@ def solve_matrices(inputs, metadata, controls, *, matrix_kind="W", aux_offsets=N
     Standalone MP2 uses the scalar solve interface instead.
     V returns direct Coulomb matrices only, without a scalar energy.
     """
-    from .controls import normalize_matrix_controls
-
     if matrix_kind == 'V':
-        from . import _v_matrices
-        return _v_matrices.solve(inputs, metadata, controls)
+        return _solve_v(inputs, metadata, controls)
     settings = normalize_matrix_controls(controls, matrix_kind)
     validate_full_inputs(inputs)
     naux, nocc, nvir = inputs["B"].shape
@@ -292,7 +209,6 @@ def solve_orbital_matrices(inputs, fragments, controls):
     A target batch limit bounds amplitude storage while sharing the same
     extended domain across every selected orbital.
     """
-    from .controls import normalize_matrix_controls
     settings = normalize_matrix_controls(controls)
     arrays = host_inputs(inputs)
     fragments = tuple(fragments)
@@ -392,9 +308,8 @@ def pullback_matrices(inputs, forward, *, energy_bar, occupied_bar, virtual_bar)
     validate_full_inputs(inputs)
     validate_matrix_result(forward, inputs)
     if forward.get('matrix_kind') == 'V':
-        from . import _v_matrices
-        return _v_matrices.pullback(inputs, forward, energy_bar=energy_bar,
-                                   occupied_bar=occupied_bar, virtual_bar=virtual_bar)
+        return _pullback_v(inputs, forward, energy_bar=energy_bar,
+                           occupied_bar=occupied_bar, virtual_bar=virtual_bar)
     replay = forward["replay"]
     if not isinstance(replay, _MatrixReplay):
         raise ValueError("matrix replay must come from solve_matrices in this process")
@@ -462,7 +377,6 @@ def begin_sequential_matrices(inputs, metadata, controls, *, matrix_kind="W"):
     until their common occupied space has been selected; no DF or Laplace
     work is repeated in the second stage. The energy remains full-ED MP2.
     """
-    from .controls import normalize_matrix_controls
     from ._memory import assess_memory
     if matrix_kind not in ('W', 'D'):
         raise ValueError('sequential matrices require W or D')
@@ -490,9 +404,8 @@ def begin_sequential_matrices(inputs, metadata, controls, *, matrix_kind="W"):
 
 def finish_sequential_virtual(forward, occupied_rotation):
     """Consume the cached amplitudes/Grams using an orthonormal ED rotation."""
-    from time import perf_counter
-    from . import _native_w
-    if forward['diagnostics'].get('native_version') != _native_w.matrix_kernel_version:
+    from . import _native_mp2
+    if forward['diagnostics'].get('native_version') != _native_mp2.matrix_kernel_version:
         raise ValueError('sequential matrix replay version differs from the native kernel')
     started = perf_counter()
     occupied_rotation = np.asarray(occupied_rotation, dtype=np.float64)
@@ -501,7 +414,7 @@ def finish_sequential_virtual(forward, occupied_rotation):
             or occupied_rotation.shape[1] > no or not np.isfinite(occupied_rotation).all()):
         raise ValueError('occupied rotation must be a finite ED coefficient matrix')
     with blas_threads(1):
-        result = _native_w.finish_sequential_virtual(
+        result = _native_mp2.finish_sequential_virtual(
             forward.pop('workspace'), np.ascontiguousarray(occupied_rotation))
     # Retain only the small occupied rotation, never the amplitude workspace.
     forward['occupied_rotation'] = np.array(occupied_rotation, dtype=np.float64, order='C', copy=True)
@@ -518,10 +431,10 @@ def pullback_sequential_matrices(inputs, forward, *, energy_bar, occupied_bar,
     ``rotation_pullback`` consumes dE/dU and returns the additional occupied-matrix
     seed. Its caller also accumulates the target/metric/ED-frame cotangents.
     """
-    from . import _native_w
+    from . import _native_mp2
     from ._memory import assess_memory
     validate_full_inputs(inputs)
-    if forward['diagnostics'].get('native_version') != _native_w.matrix_kernel_version:
+    if forward['diagnostics'].get('native_version') != _native_mp2.matrix_kernel_version:
         raise NotImplementedError('sequential W/D reverse requires the native SciPy BLAS kernel')
     if 'occupied_rotation' not in forward:
         raise ValueError('finish sequential virtual W before its pullback')
@@ -537,9 +450,126 @@ def pullback_sequential_matrices(inputs, forward, *, energy_bar, occupied_bar,
                   unavoidable_bytes=retained)
     arrays = host_inputs(inputs)
     with blas_threads(1):
-        bars, timings = _native_w.pullback_sequential_matrices(
+        bars, timings = _native_mp2.pullback_sequential_matrices(
             *(arrays[k] for k in ARRAY_NAMES), replay, forward['occupied_rotation'],
             rotation_pullback, energy_bar, occupied_bar, virtual_bar)
     validate_input_cotangents(bars, arrays)
     forward['diagnostics']['native_reverse_timings'] = timings
     return bars
+
+
+V_MATRIX_KERNEL_VERSION = 'direct_coulomb_v_v1'
+
+
+@dataclass(frozen=True)
+class _VReplay:
+    fingerprint: str
+
+
+def _symmetrize(a):
+    return (a + a.T) * .5
+
+
+def _v_target_batches(targets, settings):
+    size = settings['target_batch_size'] or len(targets)
+    for first in range(0, len(targets), size):
+        yield list(targets[first:first + size])
+
+
+def _v_grams(b, targets, settings):
+    p, no, nv = b.shape
+    x = b.reshape(p, no * nv)
+    h = x @ x.T
+    k = np.zeros_like(h)
+    vv = np.zeros((nv, nv))
+    for indices in _v_target_batches(targets, settings):
+        y = b[:, indices, :].reshape(p, len(indices) * nv)
+        k += y @ y.T
+        hy = (h @ y).reshape(p, len(indices), nv)
+        vv += .5 * np.einsum('Pia,Pic->ac', y.reshape(hy.shape), hy)
+    return x, h, k, vv
+
+
+def _v_memory(inputs, targets, settings, with_grad):
+    p, no, nv = inputs['B'].shape
+    estimate = estimate_matrix_memory(p, no, nv, len(targets), settings,
+                                      matrix_kind='V', with_grad=with_grad)
+    check_solver_memory(estimate, settings.get('memory_limit_mb'), stage='V matrices')
+    return estimate['total_bytes']
+
+
+def _solve_v(inputs, metadata, controls):
+    """Direct Coulomb Gram matrices for LIS selection, without MP2 amplitudes.
+
+    For real g[i,j,a,b] = (ia|jb), summed over selected targets i:
+        Vo[j,k] = sum(i,a,b) g[i,j,a,b] g[i,k,a,b]
+        Vv[a,c] = .5 sum(i,j,b) (g[i,j,a,b] g[i,j,c,b]
+                                 + g[i,j,b,a] g[i,j,b,c]).
+    No spin factor or exchange term is included. Eigenvalues have units Eh**2.
+    Auxiliary Gram contractions give quartic dense cost and cubic storage.
+    Only a fingerprint and small metadata survive forward; reverse rebuilds the
+    Gram matrices and returns the exact arbitrary-seed DF-factor derivative.
+    """
+    validate_full_inputs(inputs)
+    settings = normalize_matrix_controls(controls, 'V')
+    targets = _matrix_targets(metadata, inputs['B'].shape[1])
+    memory = _v_memory(inputs, targets, settings, False)
+    metadata = dict(fragment_id=metadata.get('fragment_id', 0), target_indices=targets,
+                    native_version=V_MATRIX_KERNEL_VERSION)
+    started = perf_counter()
+    with threadpool_limits(settings['threads'], user_api='blas'):
+        b = np.asarray(inputs['B'])
+        x, _, k, vv = _v_grams(b, targets, settings)
+        kb = (k @ x).reshape(b.shape)
+        vo = _symmetrize(np.einsum('Pja,Pka->jk', b, kb))
+        vv = _symmetrize(vv + .5 * np.einsum('Pja,Pjc->ac', b, kb))
+    diagnostics = dict(mode='deterministic', matrix_kind='V',
+        native_version=V_MATRIX_KERNEL_VERSION, threads=settings['threads'],
+        occupied_frobenius_se=0., virtual_frobenius_se=0.,
+        occupied_standard_error=np.zeros_like(vo), virtual_standard_error=np.zeros_like(vv),
+        occupied_target_met=True, virtual_target_met=True,
+        memory_estimate_bytes=memory, production_draws=0,
+        native_timings={'contraction_seconds': perf_counter() - started})
+    fingerprint = matrix_request_fingerprint(inputs, metadata, settings, None, matrix_kind='V')
+    result = dict(occupied=vo, virtual=vv, matrix_kind='V', diagnostics=diagnostics,
+                  metadata=metadata, controls=settings, replay=_VReplay(fingerprint))
+    validate_matrix_result(result, inputs, matrix_kind='V')
+    return result
+
+
+def _pullback_v(inputs, forward, *, energy_bar, occupied_bar, virtual_bar):
+    seed = np.asarray(energy_bar)
+    if seed.shape != () or not np.isfinite(seed) or seed != 0:
+        raise ValueError('V is matrix-only and requires energy_bar=0')
+    replay = forward['replay']
+    settings = normalize_matrix_controls(forward['controls'], 'V')
+    fingerprint = matrix_request_fingerprint(
+        inputs, forward['metadata'], settings, None, matrix_kind='V')
+    if not isinstance(replay, _VReplay) or replay.fingerprint != fingerprint:
+        raise ValueError('V matrix replay fingerprint changed')
+    seeds = []
+    for name, value in (('occupied', occupied_bar), ('virtual', virtual_bar)):
+        value = np.asarray(value, dtype=np.float64)
+        if value.shape != forward[name].shape or not np.isfinite(value).all():
+            raise ValueError(f'invalid V {name} cotangent')
+        seeds.append(_symmetrize(value))
+    so, sv = seeds
+    targets = forward['metadata']['target_indices']
+    _v_memory(inputs, targets, settings, True)
+    with threadpool_limits(settings['threads'], user_api='blas'):
+        b = np.asarray(inputs['B'])
+        p, no, nv = b.shape
+        x, h, k, _ = _v_grams(b, targets, settings)
+        ox = np.einsum('jk,Pka->Pja', so, b).reshape(x.shape)
+        vx = (b @ sv).reshape(x.shape)
+        kbar = _symmetrize(ox @ x.T + .5 * (vx @ x.T))
+        bbar = (k @ (2 * ox + vx)).reshape(b.shape)
+        hbar = np.zeros_like(h)
+        for indices in _v_target_batches(targets, settings):
+            y = b[:, indices, :]
+            vy = (y @ sv).reshape(p, len(indices) * nv)
+            y = y.reshape(vy.shape)
+            hbar += .5 * (vy @ y.T)
+            bbar[:, indices, :] += (h @ vy + 2 * kbar @ y).reshape(p, len(indices), nv)
+        bbar += ((hbar + hbar.T) @ x).reshape(b.shape)
+    return dict(foo=np.zeros_like(inputs['foo']), fvv=np.zeros_like(inputs['fvv']), B=bbar)

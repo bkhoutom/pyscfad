@@ -15,15 +15,15 @@ import pytest
     {'pilot_samples': 10},
 ])
 def test_scalar_rejects_sampling_before_preparation(options):
-    from pyscfad.dlno import driver
+    from pyscfad.dlno._solver_inputs import normalize_mp2_controls
 
     with pytest.raises(ValueError, match='deterministic|unsupported'):
-        driver._driver_controls(options, defer_grid=True)
+        normalize_mp2_controls(options, defer_grid=True)
 
 
 @pytest.mark.parametrize('kind', ['D', 'W', 'V'])
 def test_matrix_providers_reject_sampling(kind):
-    from pyscfad.dlno.controls import normalize_matrix_controls
+    from pyscfad.dlno._solver_inputs import normalize_matrix_controls
 
     for options in ({'mode': 'stochastic'}, {'matrix_tolerance': 1e-4},
                     {'pair_pilot_samples': 20}, {'energy_tolerance': 1e-5}):
@@ -32,7 +32,7 @@ def test_matrix_providers_reject_sampling(kind):
 
 
 def test_triples_accept_only_deterministic_partition():
-    from pyscfad.dlno.controls import normalize_triples_controls
+    from pyscfad.dlno._solver_inputs import normalize_triples_controls
 
     assert normalize_triples_controls(None, ccsd_t=False) is None
     assert normalize_triples_controls(None, ccsd_t=True) == {
@@ -46,12 +46,11 @@ def test_triples_accept_only_deterministic_partition():
 
 
 def test_saved_quadrature_wins_over_fixed_preflight_grid():
-    from pyscfad.dlno import driver
-    from pyscfad.dlno.controls import normalize_matrix_controls
+    from pyscfad.dlno._solver_inputs import normalize_matrix_controls, normalize_mp2_controls
 
     saved = SimpleNamespace(mp2_grid=(np.array([0., 1.]), np.array([0.6, 0.4])))
-    preflight = driver._driver_controls({'threads': 2}, defer_grid=True)
-    options = driver._driver_controls(preflight, static=saved)
+    preflight = normalize_mp2_controls({'threads': 2}, defer_grid=True)
+    options = normalize_mp2_controls(preflight, static=saved)
     matrix = normalize_matrix_controls(options)
     matrix['laplace_roots'][0] = 8.
     np.testing.assert_array_equal(options['laplace_roots'], [0., 1.])
@@ -63,7 +62,7 @@ def test_saved_quadrature_wins_over_fixed_preflight_grid():
 
 
 def test_matrix_memory_tracks_batch_limit_and_empty_space():
-    from pyscfad.dlno.controls import estimate_matrix_memory
+    from pyscfad.dlno._solver_inputs import estimate_matrix_memory
 
     whole = estimate_matrix_memory(4, 2, 3, 2, {})
     split = estimate_matrix_memory(4, 2, 3, 2, {'target_batch_size': 1})
@@ -73,47 +72,48 @@ def test_matrix_memory_tracks_batch_limit_and_empty_space():
 
 
 def test_empty_domain_preserves_array_layout_and_replay_validation():
-    from pyscfad.dlno import backend
+    from pyscfad.dlno import lis_densities
+    from pyscfad.dlno._solver_inputs import host_inputs
 
     factors = np.empty((4, 6), order='F').reshape(4, 2, 3)
     arrays = {'foo': -np.eye(2), 'fvv': np.eye(3), 'B': factors}
-    assert backend.host_inputs(arrays, native_factors=True)['B'] is factors
+    assert host_inputs(arrays, native_factors=True)['B'] is factors
     arrays['B'] = np.empty((0, 2, 3))
     metadata = {'fragment_id': 4, 'target_indices': (0, 1)}
     opts = {'global_seed': 7, 'threads': 1}
-    result = backend.solve_matrices(arrays, metadata, opts)
+    result = lis_densities.solve_matrices(arrays, metadata, opts)
     assert result['energy'] == 0.
     assert result['diagnostics']['energy_standard_error'] == 0.
     seeds = dict(energy_bar=1., occupied_bar=np.eye(2), virtual_bar=np.eye(3))
-    bars = backend.pullback_matrices(arrays, result, **seeds)
+    bars = lis_densities.pullback_matrices(arrays, result, **seeds)
     for name, array in arrays.items():
         np.testing.assert_array_equal(bars[name], np.zeros_like(array))
     arrays['foo'][0, 0] -= 0.1
     with pytest.raises(ValueError, match='fingerprint'):
-        backend.pullback_matrices(arrays, result, **seeds)
+        lis_densities.pullback_matrices(arrays, result, **seeds)
 
 
 def test_stale_sequential_workspace_fails_before_native_dispatch():
-    from pyscfad.dlno import backend
+    from pyscfad.dlno import lis_densities
 
     forward = {'diagnostics': {'native_version': 'incompatible'}}
     with pytest.raises(ValueError, match='version'):
-        backend.finish_sequential_virtual(forward, np.eye(1))
+        lis_densities.finish_sequential_virtual(forward, np.eye(1))
 
 
 @pytest.mark.parametrize('kind', ['D', 'W'])
 def test_single_excitation_scalar_and_matrix_replay(kind):
-    from pyscfad.dlno import _native_w, backend
+    from pyscfad.dlno import _native_mp2, domain_mp2, lis_densities
 
-    if not _native_w.available():
+    if not _native_mp2.available():
         pytest.skip('requires deterministic MP2/D/W kernels')
     # At a zero quadrature root, E = -weight * B**4 regardless of the gap.
     arrays = dict(foo=-np.eye(1), fvv=np.eye(1), B=np.array([[[0.5]]]))
     metadata = dict(fragment_id=4, target_indices=(0,))
     options = dict(threads=1, laplace_roots=[0.], laplace_weights=[0.25])
-    scalar = backend.solve(arrays, metadata, options)
-    matrix = backend.solve_matrices(arrays, metadata, options, matrix_kind=kind)
-    bars = backend.pullback_matrices(arrays, matrix, energy_bar=1.,
+    scalar = domain_mp2.solve(arrays, metadata, options)
+    matrix = lis_densities.solve_matrices(arrays, metadata, options, matrix_kind=kind)
+    bars = lis_densities.pullback_matrices(arrays, matrix, energy_bar=1.,
                                      occupied_bar=np.zeros((1, 1)),
                                      virtual_bar=np.zeros((1, 1)))
     assert scalar['energy'] == matrix['energy'] == -1 / 64

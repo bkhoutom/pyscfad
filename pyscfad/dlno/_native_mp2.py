@@ -6,12 +6,16 @@ within degenerate eigenspaces. Armadillo is not imported by this module.
 """
 from dataclasses import dataclass
 from time import perf_counter
+
 import numpy as np
 from scipy.linalg import eigh
 from threadpoolctl import threadpool_limits
+
 from pyscfad.cc._native_kernels import _ccsd_kernels as cpp
-from .controls import normalize_matrix_controls
-from .protocol import matrix_request_fingerprint, validate_full_inputs
+from ._solver_inputs import (
+    _matrix_aux_offsets, _matrix_targets, matrix_request_fingerprint,
+    normalize_matrix_controls, normalize_mp2_controls, validate_full_inputs,
+)
 
 matrix_kernel_version = 'scipy_blas_deterministic_w_v1'
 
@@ -31,7 +35,6 @@ def available():
 
 
 def _request(foo, fvv, factors, targets, controls, offsets=None, matrix_kind="W"):
-    from .backend import _matrix_targets, _matrix_aux_offsets
     inputs = dict(foo=foo, fvv=fvv, B=factors)
     validate_full_inputs(inputs)
     settings = normalize_matrix_controls(controls, matrix_kind)
@@ -172,8 +175,7 @@ def pullback_sequential_matrices(foo, fvv, factors, replay, rotation, rotation_p
 
 
 def solve_selected(foo, fvv, factors, targets, controls, *, aux_offsets=None, with_grad=True):
-    from .driver import _driver_controls
-    controls = _driver_controls(controls)
+    controls = normalize_mp2_controls(controls)
     from pyscf.lib import num_threads
     controls.setdefault("threads", num_threads())
     # These affect the old scalar scheduler, not the deterministic sum.

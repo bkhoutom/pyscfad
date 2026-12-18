@@ -70,3 +70,25 @@ and use `dlno.kernel(mf, domains, controls={})` or
 Run `python -m pytest -q pyscfad/dlno/test` from the built checkout.
 The molecular regression blocks stochastic imports and checks MP2, D/W/V
 selection, fragment CC energies, coordinate gradients and serial restart.
+
+## Calculation stages
+
+The public entry points are `dlno.kernel`, `dlno.value_and_grad` and their
+counterparts in `dlno.ccsd`. The modules below share one SCF reference
+and reuse saved domain and local interacting space (LIS) selections.
+
+| Stage | Implementation |
+| --- | --- |
+| SCF initialization and final gradient | `scf_response.py` collects cotangents and applies the SCF pullback once. |
+| Localization and domains | `localization.py` assigns Boys orbitals. `domains.py` builds and screens domains. `domain_orbitals.py` reconstructs their orbitals. |
+| Local density fitting | `local_df.py` projects Fock blocks and fitted factors, compresses the auxiliary space and applies the corresponding derivatives. |
+| MP2 baseline | `domain_mp2.py` runs domain or global MP2. `weak_pairs.py` evaluates the weak-pair contribution for domain MP2. |
+| LIS construction | `lis_densities.py` builds D, W or V and their derivatives. `lis.py` selects the orbitals. `smooth.py` transports fixed-rank frames and evaluates noncanonical MP2. |
+| CCSD and triples | `ccsd.py` combines fragment corrections with the baseline. `ccsd_t.py` evaluates triples and their derivatives. |
+| Shared quadrature | `_mp2_triples_quadrature.py` fits the global MP2 grid and the separate fragment triples grids. |
+| Finite differences | `numerical_hessian.py` assembles a Hessian from analytical gradients. |
+
+The public drivers and checkpoint format are unchanged. Code importing
+internal modules directly must use the new paths. For example, the scalar
+solver is now `domain_mp2.solve` and the density solver is
+`lis_densities.solve_matrices`.

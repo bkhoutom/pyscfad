@@ -3,9 +3,9 @@
 Importing this package does not import MPI or an external solver.
 """
 
-from ._df_basis import basis_kwargs
 from ._selection import (BoysDomainThresholds, DomainGroup, DomainSelections,
-                         build_domain_groups, build_domain_selections)
+                         build_domain_groups)
+from .domains import build_domain_selections
 
 __all__ = [
     "kernel", "value_and_grad",
@@ -17,7 +17,7 @@ __all__ = [
 
 def materialize_domain_selections(mf, static, *, common=None):
     """Resolve all ED labels for inspection; calculations prepare one at a time."""
-    from ._ed_selection import materialize_domain_selections as materialize
+    from .domain_orbitals import materialize_domain_selections as materialize
     return materialize(mf, static, common=common)
 
 
@@ -36,7 +36,8 @@ def kernel(mf, static=None, *, boys_grouping=None, frozen=None, domain_link=Fals
     With ``static``, omit ``boys_grouping`` and use its saved
     settings. For explicit domain options use ``build_domain_selections``.
     """
-    from .driver import kernel as domain_kernel
+    from .local_df import basis_kwargs
+    from .domain_mp2 import kernel as domain_kernel
     return domain_kernel(mf, static, boys_grouping=boys_grouping, frozen=frozen,
                          controls=controls, comm=comm, lo_kwargs=lo_kwargs, domain_link=domain_link,
                          merge_identical=merge_identical, parallel_scf_jk=parallel_scf_jk,
@@ -61,7 +62,8 @@ def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=Non
     ``"system"`` uses one full-system fragment. Do not combine it with
     ``static`` or ``build_static``.
     """
-    from .driver import value_and_grad as domain_value_and_grad
+    from .local_df import basis_kwargs
+    from .domain_mp2 import value_and_grad as domain_value_and_grad
     return domain_value_and_grad(
         mol, build_mf, static, boys_grouping=boys_grouping, frozen=frozen, controls=controls,
         comm=comm, include_hf=include_hf, lo_kwargs=lo_kwargs, domain_link=domain_link,

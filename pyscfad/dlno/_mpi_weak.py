@@ -10,8 +10,8 @@ import time
 import jax
 import numpy as np
 
-from . import _pairs
-from .adjoint import add_cotangent
+from . import weak_pairs
+from .scf_response import add_cotangent
 
 
 LAST_DIAGNOSTICS = {}
@@ -128,13 +128,13 @@ def weak_pair_contribution(mf, common, static, pairs, comm, *, with_grad):
     start = time.perf_counter()
     error = None
     try:
-        _pairs.configure_compilation_cache()
+        weak_pairs.configure_compilation_cache()
         pairs = tuple(pairs)
         indices = sorted({int(index) for pair in pairs for index in pair})
         owners = {index: slot % size for slot, index in enumerate(indices)}
         owned_indices = tuple(index for index in indices if owners[index] == rank)
-        _pairs._weak_numpy.require_supported(mf, common)
-        bars = _pairs._weak_numpy.zeros((mf, common)) if with_grad else None
+        weak_pairs._host_require_supported(mf, common)
+        bars = weak_pairs._host_zeros((mf, common)) if with_grad else None
         xp = np
         energy = xp.zeros((), dtype=common.s1e.dtype)
         prepared = {}
@@ -153,10 +153,10 @@ def weak_pair_contribution(mf, common, static, pairs, comm, *, with_grad):
     try:
         for index in owned_indices:
             if with_grad:
-                prepared[index], linearizations[index] = _pairs._prepare_weak_endpoint(
+                prepared[index], linearizations[index] = weak_pairs._prepare_weak_endpoint(
                     mf, common, static, index)
             else:
-                prepared[index] = _pairs.build_weak_endpoint(mf, common, static, index)
+                prepared[index] = weak_pairs.build_weak_endpoint(mf, common, static, index)
             diagnostics['n_endpoint_builds'] += 1
         jax.block_until_ready(prepared)
     except Exception as exc:
@@ -175,15 +175,15 @@ def weak_pair_contribution(mf, common, static, pairs, comm, *, with_grad):
         # exchanged endpoints, so numerical reductions have identical shapes.
         originals = ({index: endpoints[index] for index in owned_indices}
                      if with_grad else {})
-        endpoints = {index: _pairs.pad_endpoint(value)
+        endpoints = {index: weak_pairs.pad_endpoint(value)
                      for index, value in endpoints.items()}
         endpoint_bars = ({index: jax.tree_util.tree_map(xp.zeros_like, endpoints[index])
                           for index in indices} if with_grad else None)
         for pair in pairs[rank::size]:
             left, right = pair
-            weight = _pairs.weak_pair_weight(static, left, right)
+            weight = weak_pairs.weak_pair_weight(static, left, right)
             if with_grad:
-                value, (left_bar, right_bar) = _pairs.pair_energy_and_grad(
+                value, (left_bar, right_bar) = weak_pairs.pair_energy_and_grad(
                     endpoints[left], endpoints[right], static.thresholds.multipole_order)
                 left_bar, right_bar = jax.tree_util.tree_map(
                     lambda x: weight * x, (left_bar, right_bar))
@@ -193,7 +193,7 @@ def weak_pair_contribution(mf, common, static, pairs, comm, *, with_grad):
                     add_cotangent, endpoint_bars[right], right_bar)
                 del left_bar, right_bar
             else:
-                value = _pairs._multipole_pair_energy(
+                value = weak_pairs._multipole_pair_energy(
                     endpoints[left], endpoints[right], static.thresholds.multipole_order)
             energy = energy + weight * value
             diagnostics['n_pairs'] += 1
@@ -222,10 +222,10 @@ def weak_pair_contribution(mf, common, static, pairs, comm, *, with_grad):
                 original = originals.pop(index)
                 endpoint_bar = owned_bars.pop(index)
                 linearization = linearizations.pop(index)
-                rebuilt, pullback = _pairs._replay_weak_endpoint(
+                rebuilt, pullback = weak_pairs._replay_weak_endpoint(
                     mf, linearization, static, index)
-                _pairs._check_endpoint_replay(rebuilt, original, index)
-                contribution = pullback(_pairs.crop_endpoint_cotangent(endpoint_bar, original))
+                weak_pairs._check_endpoint_replay(rebuilt, original, index)
+                contribution = pullback(weak_pairs.crop_endpoint_cotangent(endpoint_bar, original))
                 bars = jax.tree_util.tree_map(add_cotangent, bars, contribution)
                 jax.block_until_ready(bars)
                 diagnostics['n_endpoint_replays'] += 1

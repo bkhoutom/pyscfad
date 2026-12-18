@@ -1,7 +1,8 @@
-"""Host MPI scheduling of complete DLNO domain jobs and shared response.
+"""Host MPI scheduling for domain MP2 and DLNO-CCSD(T).
 
-Only numerical shared references cross MPI. The strong preparation packet and
-its pullback stay together on their round-robin owner. MPI is imported lazily.
+Selection metadata, shared references and completed host contributions cross
+MPI. Native replay records and pullbacks stay on each group's owner. MPI is
+imported lazily.
 """
 
 from contextlib import contextmanager
@@ -13,7 +14,7 @@ import jax
 import numpy
 from pyscfad import numpy as np
 from pyscfad.tools import resource_profile
-from ._df_basis import basis_kwargs
+from .local_df import basis_kwargs
 
 _TREE_REDUCE_CHUNK_BYTES = 64 * 1024**2
 _TREE_REDUCE_MAX_COUNT = int(numpy.iinfo(numpy.int32).max)
@@ -298,13 +299,13 @@ def _validate_molecule_signature(actual, expected, label):
 def _validate_shared_reference(mf, common, canonical, expected_common, signature, static,
                                *, with_grad, correlation_auxbasis=None):
     """Require actual signed values and molecular definitions before owner work."""
-    from . import driver
+    from . import domain_mp2, scf_response
 
-    driver._validate_static(static)
-    driver._validate_reference(mf, static,
+    domain_mp2._validate_static(static)
+    domain_mp2._validate_reference(mf, static,
         **basis_kwargs(correlation_auxbasis))
     if with_grad:
-        driver._coordinate_only(mf.mol)
+        scf_response._coordinate_only(mf.mol)
     actual_signature = _reference_signature(mf)
     if actual_signature['auxbasis'] != signature['auxbasis']:
         raise ValueError('worker auxiliary basis definition differs from root')
@@ -385,7 +386,7 @@ def _run_domain_mpi(initializer, worker_initializer, static, controls, comm, *,
                     with_grad, include_hf=False, merge_identical=True,
                     parallel_scf_jk=True, scf_worker_initializer=None):
     """Schedule domains between distributed shared SCF/reference sessions."""
-    from . import driver
+    from . import domain_mp2
 
     global LAST_RUN_DIAGNOSTICS
     LAST_RUN_DIAGNOSTICS = None
@@ -397,7 +398,7 @@ def _run_domain_mpi(initializer, worker_initializer, static, controls, comm, *,
             raise TypeError('parallel_scf_jk must be a bool')
         return parallel_scf_jk
 
-    enabled = driver._root_call(comm, rank, select_service, 'SCF service option')
+    enabled = domain_mp2._root_call(comm, rank, select_service, 'SCF service option')
     enabled = comm.bcast(enabled, root=0)
     service = None
     start = time.perf_counter()
@@ -419,35 +420,37 @@ def _run_domain_mpi(initializer, worker_initializer, static, controls, comm, *,
 def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
                      with_grad, include_hf, merge_identical, scf_service, start):
     """Run complete owner jobs while the optional DF service is paused."""
-    from . import backend, driver
+    from . import domain_mp2, scf_response
     from ._selection import build_domain_groups
-    from .adjoint import apply_selected_pullback, zero_term_cotangents
+    from ._solver_inputs import normalize_mp2_controls
+    from .local_df import apply_selected_pullback
+    from .scf_response import zero_term_cotangents
 
     rank, size = comm.Get_rank(), comm.Get_size()
     totals, group_rows, phases = {}, [], {}
     phase_start = start
     with _timed_section('dlno.domain.initialize', totals, 'initialize'):
-        state = (driver._root_call(comm, rank, initializer, 'initial preparation')
+        state = (domain_mp2._root_call(comm, rank, initializer, 'initial preparation')
                  if scf_service is None else scf_service.run_initial(initializer))
 
         empty = comm.bcast(state.get('empty', False) if rank == 0 else None, root=0)
         if empty:
-            finish = lambda: driver._finish(state, with_grad=with_grad, include_hf=include_hf)
-            return (driver._root_call(comm, rank, finish, 'empty response')
+            finish = lambda: scf_response._finish(state, with_grad=with_grad, include_hf=include_hf)
+            return (domain_mp2._root_call(comm, rank, finish, 'empty response')
                     if scf_service is None else scf_service.run_final(finish))
 
         def root_metadata():
             authoritative = state['static']
             groups = build_domain_groups(authoritative, merge_identical=merge_identical)
-            resolved = driver._driver_controls(controls, static=authoritative)
+            resolved = normalize_mp2_controls(controls, static=authoritative)
             return (authoritative, groups, state['weak_pairs'], resolved,
                     _reference_signature(state['mf']),
                     {'correlation_auxbasis': state.get('correlation_auxbasis'),
                      'mp2_aux_svd_tol': state.get('mp2_aux_svd_tol')})
 
-        metadata = driver._root_call(comm, rank, root_metadata, 'shared domain selection')
+        metadata = domain_mp2._root_call(comm, rank, root_metadata, 'shared domain selection')
         static, groups, pairs, controls, signature, correlation = comm.bcast(metadata, root=0)
-        shared_tree = driver._root_call(comm, rank, lambda: {
+        shared_tree = domain_mp2._root_call(comm, rank, lambda: {
             'canonical': {name: getattr(state['mf'], name)
                           for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')},
             'common': state['common'],
@@ -470,7 +473,7 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
                                        **basis_kwargs(state.get('correlation_auxbasis')))
             state['energy'] = np.zeros((), dtype=common.s1e.dtype)
             state['variance'] = 0.0
-            # Root already owns live zero trees from driver._initialize.
+            # Root already owns live zero trees from domain_mp2._initialize.
             if rank != 0:
                 state['mf_bar'], state['common_bar'] = (
                     zero_term_cotangents(state['mf'], state['common']) if with_grad else (None, None))
@@ -488,7 +491,7 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
         energy, bars = _weak_contribution(state, static, pairs, comm, with_grad=with_grad)
         state['energy'] = state['energy'] + energy
         if with_grad:
-            driver._add_bars(state, *bars)
+            scf_response._add_bars(state, *bars)
         jax.block_until_ready((state['energy'], state['mf_bar'], state['common_bar']))
 
     with _timed_section('dlno.domain.weak', totals, 'weak'):
@@ -505,12 +508,12 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
                    'target_indices': tuple(group.target_indices),
                    'fragment_indices': tuple(group.fragment_indices)}
             group_start = time.perf_counter()
-            with driver._mp2_df_scope(state, static.fragments[group_id].extended_atoms,
+            with domain_mp2._mp2_df_scope(state, static.fragments[group_id].extended_atoms,
                                       static.fragments[group_id].pao_center_atoms,
                                       with_grad=with_grad) as shared:
                 with _timed_section('dlno.domain.prepare', totals, 'prepare'):
                     stage_start = time.perf_counter()
-                    prepared = driver._prepare(state, static, group, controls, with_grad)
+                    prepared = domain_mp2._prepare(state, static, group, controls, with_grad)
                     row['prepare'] = time.perf_counter() - stage_start
                     row['input_shapes'] = {name: tuple(array.shape) for name, array in prepared[1].items()}
                 metadata = {
@@ -524,13 +527,13 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
                 }
                 with _timed_section('dlno.domain.native', totals, 'native'):
                     stage_start = time.perf_counter()
-                    result = backend.solve(prepared[1], metadata, controls, with_grad=with_grad)
+                    result = domain_mp2.solve(prepared[1], metadata, controls, with_grad=with_grad)
                     row['native'] = time.perf_counter() - stage_start
                 with _timed_section('dlno.domain.input_pullback', totals, 'input_pullback'):
                     stage_start = time.perf_counter()
                     if with_grad:
-                        driver._add_bars(state, *apply_selected_pullback(prepared[2], prepared[0], result))
-                    state['mf_bar'] = driver._finish_mp2_df(shared, state['mf_bar'])
+                        scf_response._add_bars(state, *apply_selected_pullback(prepared[2], prepared[0], result))
+                    state['mf_bar'] = domain_mp2._finish_mp2_df(shared, state['mf_bar'])
                     state['energy'] = state['energy'] + result['energy']
                     state['variance'] += float(result['energy_standard_error']) ** 2
                     jax.block_until_ready((state['energy'], state['mf_bar'], state['common_bar']))
@@ -563,8 +566,8 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
     phases['reduce'] = time.perf_counter() - phase_start
     phase_start = time.perf_counter()
     with _timed_section('dlno.domain.response', totals, 'response'):
-        finish = lambda: driver._finish(state, with_grad=with_grad, include_hf=include_hf)
-        result = (driver._root_call(comm, rank, finish, 'final response')
+        finish = lambda: scf_response._finish(state, with_grad=with_grad, include_hf=include_hf)
+        result = (domain_mp2._root_call(comm, rank, finish, 'final response')
                   if scf_service is None else scf_service.run_final(finish))
     phases['response'] = time.perf_counter() - phase_start
     from . import _mpi_weak
@@ -593,3 +596,158 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
 
     _collective_call(comm, finish_diagnostics, 'final diagnostic assembly')
     return result if rank == 0 else None
+
+
+def _build_cc_worker(worker_initializer, canonical, signature):
+    """Construct the worker reference used by the shared CC impurity solver."""
+    mf = _build_worker(worker_initializer, canonical, signature)
+    # Occupations are static metadata. PySCF's frozen-list orbital count
+    # updates a mask derived from them, requiring a host NumPy array.
+    mf.mo_occ = numpy.asarray(mf.mo_occ)
+    # Keep a declared disk DF source in its original global auxiliary frame.
+    # Without its placeholder, finite CC domains choose a local fitting model.
+    source = getattr(mf.with_df, '_cderi_to_save', None)
+    if source is not None and getattr(mf.with_df, '_prefer_cderi_to_save', False):
+        mf.with_df.attach_outcore_cderi(source)
+    return mf
+
+
+def _run_cc_mpi(initializer, worker_initializer, comm, *, with_grad,
+                include_hf=False, merge_identical=True, verbose_imp=0,
+                ccsd_t=False, return_components=False,
+                parallel_scf_jk=True, scf_worker_initializer=None,
+                vvvv_direct=False):
+    """Run CC owner jobs between optional distributed SCF/reference sessions."""
+    from . import domain_mp2
+
+    _collective_call(comm, _check_mpi_thread_support, 'CC MPI thread preflight')
+    rank = comm.Get_rank()
+
+    def select_service():
+        if not isinstance(vvvv_direct, bool):
+            raise TypeError('vvvv_direct must be a bool')
+        if not isinstance(parallel_scf_jk, bool):
+            raise TypeError('parallel_scf_jk must be a bool')
+        return parallel_scf_jk
+
+    enabled = domain_mp2._root_call(comm, rank, select_service, 'CC SCF service option')
+    enabled = comm.bcast(enabled, root=0)
+    service = None
+    try:
+        if enabled:
+            from ._mpi_scf import DomainSCFService
+            service = DomainSCFService(comm, scf_worker_initializer)
+        return _run_cc_jobs(initializer, worker_initializer, comm,
+                            with_grad=with_grad, include_hf=include_hf,
+                            merge_identical=merge_identical, verbose_imp=verbose_imp,
+                            ccsd_t=ccsd_t, return_components=return_components,
+                            scf_service=service, vvvv_direct=vvvv_direct)
+    finally:
+        # Collective failures after PAUSE leave all ranks outside serve().
+        # Release executor tokens retained by root's shared pullback closures.
+        if service is not None:
+            service.close_local()
+
+
+def _run_cc_jobs(initializer, worker_initializer, comm, *, with_grad,
+                 include_hf, merge_identical, verbose_imp, ccsd_t,
+                 return_components, scf_service, vvvv_direct):
+    """Keep round-robin CC ownership paused between the two shared phases."""
+    from . import ccsd, domain_mp2
+    from ._selection import build_domain_groups
+    from .scf_response import zero_term_cotangents
+
+    rank, size = comm.Get_rank(), comm.Get_size()
+    initialized = (domain_mp2._root_call(comm, rank, initializer, 'CC initial preparation')
+                   if scf_service is None else scf_service.run_initial(initializer))
+    state = initialized[0] if rank == 0 else None
+
+    def root_metadata():
+        _, static, baseline, matrix = initialized
+        groups = build_domain_groups(static.mp2_static, merge_identical=merge_identical)
+        options = dict(include_hf=include_hf, verbose_imp=verbose_imp, ccsd_t=ccsd_t,
+                       triples_controls=state['cc_triples_controls'], vvvv_direct=vvvv_direct,
+                       return_components=return_components)
+        options.update(state.get('cc_solver_options', {}))
+        return (static, baseline, matrix, groups, state['weak_pairs'], options,
+                _reference_signature(state['mf']),
+                {'correlation_auxbasis': state.get('correlation_auxbasis'),
+                 'mp2_aux_svd_tol': state.get('mp2_aux_svd_tol')})
+
+    metadata = domain_mp2._root_call(comm, rank, root_metadata, 'CC owner work selection')
+    static, baseline, matrix, groups, pairs, options, signature, correlation = comm.bcast(metadata, root=0)
+    shared = domain_mp2._root_call(comm, rank, lambda: {
+        'canonical': {name: getattr(state['mf'], name)
+                      for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')},
+        'common': state['common'],
+    }, 'CC shared reference selection')
+    payload = _broadcast_array_tree(comm, shared)
+
+    def setup():
+        nonlocal state
+        from pyscfad.lib._compilation_cache import configure_compilation_cache
+        configure_compilation_cache()
+        if rank != 0:
+            mf = _build_cc_worker(worker_initializer, payload['canonical'], signature)
+            state = dict(mf=mf, common=jax.tree_util.tree_map(np.asarray, payload['common']),
+                         static=static.mp2_static, common_pullback=None,
+                         scf_pullback=None, weak_pairs=pairs)
+        _install_correlation_config(state, correlation)
+        _validate_shared_reference(state['mf'], state['common'], payload['canonical'],
+                                   payload['common'], signature, static.mp2_static,
+                                   with_grad=with_grad,
+                                   **basis_kwargs(state.get('correlation_auxbasis')))
+        state.update(energy=np.zeros((), dtype=state['common'].s1e.dtype),
+                     variance=0., baseline_energy=0., weak_energy=0.)
+        # Preserve the live root trees already allocated by domain_mp2._initialize.
+        if rank != 0:
+            state['mf_bar'], state['common_bar'] = (
+                zero_term_cotangents(state['mf'], state['common']) if with_grad else (None, None))
+        ccsd._clear_jax_caches('initialization', state['mf'], state['common'])
+
+    _collective_call(comm, setup, 'CC worker reference setup')
+    if with_grad:
+        _collect_tree_schema(comm, (state['mf_bar'], state['common_bar']))
+    del initialized, shared, payload, metadata
+    # Global MP2 or weak completion is evaluated once, on root, before reduction.
+    _collective_call(comm, lambda: ccsd._run_baseline(state, static, baseline, with_grad=with_grad)
+                     if rank == 0 else None,
+                     'CC independent baseline')
+    records, error, group_id = [], None, None
+    try:
+        for position in range(rank, len(groups), size):
+            group = groups[position]
+            group_id = group.representative_index
+            # The broadcast static may be a fragment plan. _run_group selects
+            # each requested LIS from its live densities, consumes its complete VJP,
+            # and returns component records without mutating the plan.
+            records.extend(ccsd._run_group(
+                state, static, group, baseline, matrix, with_grad=with_grad,
+                verbose_imp=options['verbose_imp'], ccsd_t=options['ccsd_t'],
+                triples_controls=options['triples_controls'],
+                vvvv_direct=options['vvvv_direct'],
+                lis_aux_svd_tol=options.get('lis_aux_svd_tol')))
+            ccsd._clear_jax_caches('after_group', state['energy'], state['mf_bar'],
+                                  state['common_bar'], frag=group.representative_index+1)
+            gc.collect()
+    except Exception as exc:
+        error = _error(exc, f'CC group {group_id}')
+    _raise_if_any_rank_failed(comm, error)
+    scalars = tree_sum_to_root(comm, (
+        state['energy'], state['variance'], state['baseline_energy'], state['weak_energy']))
+    bars = tree_sum_to_root(comm, (state['mf_bar'], state['common_bar'])) if with_grad else None
+    gathered = comm.gather(records, root=0)
+
+    def finish():
+        state['energy'], variance, baseline_energy, weak_energy = scalars
+        state.update(variance=float(variance), baseline_energy=float(baseline_energy),
+                     weak_energy=float(weak_energy))
+        if with_grad:
+            state['mf_bar'], state['common_bar'] = bars
+        records = [item for rows in gathered for item in rows]
+        return ccsd._finish(state, static, records, with_grad=with_grad,
+                            include_hf=options['include_hf'],
+                            return_components=options['return_components'])
+
+    return (domain_mp2._root_call(comm, rank, finish, 'CC final shared response')
+            if scf_service is None else scf_service.run_final(finish))

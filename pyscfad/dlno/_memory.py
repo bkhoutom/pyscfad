@@ -1,17 +1,28 @@
-"""Host memory observations and advisory DLNO forecasts (decimal MB).
+# Copyright 2026 The PySCFAD Authors
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
+"""Observe memory, estimate DLNO workspaces in decimal MB and release unused pages.
 
 Only a verified cgroup memory-plus-swap capacity can prove that a required new
 array cannot fit. RAM-only limits, usage/free space and scheduler allocations
 are planning signals.
-No MPI calls, native allocator settings or numerical controls live here.
 """
 from contextvars import ContextVar
+import ctypes
 from dataclasses import dataclass
-from functools import wraps
+from functools import lru_cache, wraps
+import gc
 import os
 from pathlib import Path
 import re
+import sys
 import warnings
+
+import jax
+import numpy
+from pyscf import lib as pyscf_lib
+from pyscfad.tools import resource_profile
+
+from ._solver_inputs import _integer_control
 
 
 @dataclass(frozen=True)
@@ -244,3 +255,126 @@ def assess_memory(stage, estimate_mb, *, configured_mb=None, estimate_kind='work
                 f'planning allowance={mb(allowance)} ({info.allowance_source}); continuing',
                 RuntimeWarning, stacklevel=2)
     return info
+
+
+def _native_workspace_mb(naux, nocc, nvir, *, with_grad,
+                         mode="deterministic", target_batch_size=1, threads=None):
+    """Account for bounded OpenMP scratch, without private full B tensors."""
+    if mode != 'deterministic':
+        raise ValueError('domain mode must be deterministic')
+    # Query the runtime so lib.num_threads() overrides are counted too. Using
+    # its requested maximum conservatively covers a smaller OMP_THREAD_LIMIT.
+    inherited_threads = max(1, int(pyscf_lib.num_threads()))
+    if threads is not None:
+        threads = _integer_control("threads", threads, minimum=0)
+    # Preparation uses the inherited team; the native call may request more.
+    threads = max(inherited_threads, threads or inherited_threads)
+    owners = min(threads, nocc)
+    # Exact pair GEMMs have a 64 MiB worker ceiling and a tiled fallback.
+    # A single auxiliary column is the unavoidable lower bound on scratch.
+    exact = owners * max(64 * 1024**2, 48 * naux)
+    if with_grad:
+        exact += 16 * owners * naux * nvir  # one-target U/C reductions
+    transform = 8 * owners * naux * nvir
+    if with_grad:
+        reverse = 8 * min(threads, naux) * (
+            2 * (nocc * nocc + nvir * nvir) + 3 * nocc * nvir)
+        transform = max(transform, reverse, 32 * 1024**2)
+    # At most 32 batches retain 131072 four-role records plus a pointer
+    # partition (7 MiB together); reserve 8 MiB including small wave metadata.
+    scatter = 8 * 1024**2 if with_grad else 0
+    workspace = max(exact, transform) + scatter
+    batch = nocc if target_batch_size is None else min(
+        nocc, _integer_control("target_batch_size", target_batch_size))
+    # Conservatively reserve the selected Gram cache and reverse scratch
+    # beyond the DF/layout buffers counted by the caller. No all-target
+    # cache is retained unless the caller explicitly requests that batch.
+    workspace += 8 * nocc * nvir * nvir * ((2 if with_grad else 1) * batch
+                                            + (4 if with_grad else 1))
+    return workspace / 1e6
+
+
+def check_domain_memory(mf, static, fragment_index, *, with_grad,
+                          virtual_block_size=16, mode="deterministic",
+                          target_batch_size=1, threads=None, correlation_auxbasis=None,
+                          shared_factor=False):
+    """Guard one finite domain using its local auxiliary basis and buffers.
+
+    This estimates the local solver/RI working set, not a measured process
+    peak. The shared SCF/localization tape remains resident across domains.
+    """
+    from pyscfad.lno import df as lno_df
+    from pyscfad.lno._df_direct import _local_direct_workspace_mb
+
+    fragment = static.fragments[fragment_index]
+    nocc = len(fragment.strong_occ_metric_keep)
+    nvir = len(fragment.strong_virtual.metric_keep)
+    if nvir == 0:
+        return 0.0
+    auxmol = lno_df.make_local_auxmol(mf, fragment.pao_center_atoms, correlation_auxbasis)
+    naux = int(auxmol.nao)
+    # Preparation residual/input, host/layout buffers, dressed factors and
+    # reverse bars. Target branches have only one occupied row.
+    factor = ((4 if with_grad else 2) if shared_factor else (10 if with_grad else 5))
+    elements = factor * naux * nocc * nvir
+    elements += (6 if with_grad else 3) * naux * nvir
+    elements += 4 * naux * naux  # fitting metric and its reverse work
+    elements += (8 if with_grad else 4) * (nocc * nocc + nvir * nvir)
+    block = min(nvir, int(virtual_block_size))
+    elements += 8 * block * block + 6 * naux * block
+    estimate_mb = elements * 8 / 1e6
+    estimate_mb += _local_direct_workspace_mb(
+        mf.mol.max_memory, getattr(mf.with_df, 'max_memory', mf.mol.max_memory),
+        reserve_bytes=elements * 8)
+    estimate_mb += _native_workspace_mb(naux, nocc, nvir,
+                                        with_grad=with_grad,
+                                        mode=mode, target_batch_size=target_batch_size,
+                                        threads=threads)
+    limit_mb = float(getattr(mf, "max_memory", mf.mol.max_memory))
+    # One local float64 B[P,i,a] is unavoidable; all copy/scratch factors above
+    # remain forecasts and cannot justify a stop.
+    assess_memory('domain', estimate_mb, configured_mb=limit_mb,
+                  unavoidable_bytes=naux * nocc * nvir * numpy.dtype('float64').itemsize)
+    return estimate_mb
+
+
+@lru_cache(maxsize=1)
+def _get_malloc_trim():
+    """Return glibc's optional heap trimmer, without adding a libc dependency."""
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except (AttributeError, OSError):
+        return None
+    trim.argtypes = [ctypes.c_size_t]
+    trim.restype = ctypes.c_int
+    return trim
+
+
+def _enabled(name, default):
+    return os.environ.get(name, default).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def release_memory(stage, *live_results, clear_caches=False,
+                   profile_prefix='dlno.mp2', **metadata):
+    """Collect dead objects and return unused heap pages, preserving live arrays.
+
+    Call after dropping consumed inputs and pullbacks. Heap trimming defaults
+    on where glibc provides it; PYSCFAD_STC_TRIM_MEMORY=0 disables it. Clearing
+    compiled kernels requires both an eligible boundary (clear_caches=True)
+    and PYSCFAD_STC_CLEAR_JAX_CACHES=1. Other boundaries preserve those kernels.
+    """
+    clear = clear_caches and _enabled('PYSCFAD_STC_CLEAR_JAX_CACHES', '0')
+    trim_heap = _enabled('PYSCFAD_STC_TRIM_MEMORY', '1')
+    phase = 'clear_jax_caches' if clear else 'release_memory'
+    with resource_profile.section(f'{profile_prefix}.{phase}', stage=stage,
+                                  trim_heap=trim_heap, **metadata):
+        jax.block_until_ready(live_results)
+        if clear:
+            jax.clear_caches()
+        gc.collect()
+        if trim_heap:
+            trim = _get_malloc_trim()
+            if trim is not None:
+                trim(0)

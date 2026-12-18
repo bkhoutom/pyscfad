@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from pyscfad import lib
-from pyscfad.dlno.smooth_triples import _integral_blocks
+from pyscfad.dlno.ccsd_t import _integral_blocks
 
 
 class CachedOnly(SimpleNamespace):

@@ -1,12 +1,10 @@
-"""Fixed and molecule-fitted positive Laplace quadrature.
+# Copyright 2026 The PySCFAD Authors
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
+"""Fixed and fitted Laplace quadrature for MP2 densities, energies and triples.
 
-Spectra are active canonical orbital energies in hartree, with frozen orbitals
-already excluded. Fit once on the host after SCF and keep the arrays fixed for
-selection, differentiation, replay and finite differences. Kernel diagnostics
-measure quadrature alone; they do not bound molecular energy or force errors.
-
-The histogram and analytic residual/Jacobian follow the reference
-``fit_kat_laplace_grid.py`` distributed with the fitted-LT tests.
+Use active canonical orbital energies in hartree. Fit once on the host
+after SCF and keep the arrays fixed for selection, differentiation, replay
+and finite differences. Diagnostics measure quadrature error alone.
 """
 from time import perf_counter
 
@@ -14,7 +12,34 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.special import roots_laguerre
 
-from .controls import default_laplace_grid
+
+def default_laplace_grid():
+    """Return independent arrays for the original six-point fixed grid."""
+    roots = np.array([0.003431, 0.023534, 0.088984, 0.275603, 0.757121, 1.906218])
+    weights = np.array([0.009348, 0.035196, 0.107559, 0.293035, 0.729094, 1.690608])
+    return roots * 2.6, weights * 2.6
+
+
+def resolve_mp2_grid(grid=None):
+    """Own and validate the shared MP2 and matrix (roots, weights) pair."""
+    if grid is None:
+        grid = default_laplace_grid()
+    if not isinstance(grid, (tuple, list)) or len(grid) != 2:
+        raise ValueError('mp2_grid must be a (roots, weights) pair')
+    result = {}
+    for name, raw in zip(('laplace_roots', 'laplace_weights'), grid):
+        if raw is None or np.iscomplexobj(raw):
+            raise ValueError(f'{name} must be a nonempty finite real vector')
+        try:
+            values = np.array(raw, dtype=np.float64, copy=True)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f'{name} must be a nonempty finite real vector') from exc
+        if values.ndim != 1 or not values.size or not np.isfinite(values).all():
+            raise ValueError(f'{name} must be a nonempty finite real vector')
+        result[name] = values
+    if result['laplace_roots'].shape != result['laplace_weights'].shape or np.any(result['laplace_roots'] < 0):
+        raise ValueError('Laplace roots/weights must match and roots must be nonnegative')
+    return result
 
 
 def molecular_denominator_bounds(occupied: np.ndarray,
@@ -97,7 +122,7 @@ def _spectra(occupied, virtual):
     return arrays
 
 
-def fit_grid(delta, probability, points, lam):
+def _fit_laplace_grid(delta, probability, points, lam):
     """Choose the best successful positive fit from the three reference starts."""
     laguerre_t, laguerre_w = roots_laguerre(points)
     best, best_norm = None, np.inf
@@ -195,7 +220,7 @@ def make_laplace_grid(occupied=None, virtual=None, *, kind="default", points=6,
         started = perf_counter()
         lo, hi = molecular_denominator_bounds(occupied, virtual)
         delta, probability = denominator_histogram(occupied, virtual, 600, lo, hi)
-        roots, weights = fit_grid(delta, probability, points, lam)
+        roots, weights = _fit_laplace_grid(delta, probability, points, lam)
         diagnostics['fitting_seconds'] = perf_counter() - started
         diagnostics['lambda_gradient'] = lam
         diagnostics.update(laplace_grid_diagnostics(occupied, virtual, roots, weights))
@@ -203,7 +228,7 @@ def make_laplace_grid(occupied=None, virtual=None, *, kind="default", points=6,
     return roots, weights, diagnostics
 
 
-def select_mp2_grid(occupied, virtual, *, grid=None, points=6):
+def build_mp2_grid(occupied, virtual, *, grid=None, points=6):
     """Fit one global MP2/W grid, or save an explicit override with diagnostics.
 
     Returned metadata is scientific and reproducible: timing is deliberately
@@ -214,9 +239,36 @@ def select_mp2_grid(occupied, virtual, *, grid=None, points=6):
             occupied, virtual, kind='fitted', points=points)
         diagnostics.pop('fitting_seconds', None)
     else:
-        from .controls import resolve_mp2_grid
         resolved = resolve_mp2_grid(grid)
         roots, weights = resolved['laplace_roots'], resolved['laplace_weights']
         diagnostics = dict(kind='explicit', points=len(roots),
             **laplace_grid_diagnostics(occupied, virtual, roots, weights))
     return (roots, weights), diagnostics
+
+
+def build_triples_grid(eocc, evir, *, points=4):
+    """Positive fitted triples quadrature, fixed during differentiation.
+
+    The fit targets both 1/D and 1/D^2. Report the largest relative error
+    for each on a dense grid of positive denominators D.
+    """
+    from ._solver_inputs import _integer_control
+    points = _integer_control('triples_laplace_points', points)
+    lo = 3 * float(np.min(evir) - np.max(eocc))
+    hi = 3 * float(np.max(evir) - np.min(eocc))
+    if lo <= 0:
+        raise ValueError('smooth triples requires a positive occupied-virtual gap')
+    delta = np.geomspace(lo, hi, 300)
+    probability = (delta / hi)**2
+    probability /= probability.sum()
+    try:
+        nodes, weights = _fit_laplace_grid(delta, 100 * probability, points, .1)
+    except RuntimeError:
+        nodes, weights = _fit_laplace_grid(delta, probability, points, .1)
+    dense = np.geomspace(lo, hi, 10001)
+    kernel = np.exp(-dense[:, None] * nodes)
+    return nodes, weights, dict(kind='fitted', denominator_bounds=[lo, hi],
+        points=points, lambda_gradient=.1,
+        max_relative_energy_error=float(np.max(np.abs(dense * (kernel @ weights) - 1))),
+        max_relative_derivative_error=float(np.max(np.abs(
+            dense**2 * (kernel @ (weights * nodes)) - 1))))

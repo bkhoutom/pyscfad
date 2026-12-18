@@ -17,7 +17,8 @@ import scipy.linalg as scipy_linalg
 from pyscfad import numpy as np, scipy
 from pyscfad.lno import lno_base
 from ._selection import DomainSelections, _cc_groups
-from ._domain import BoysEDFrame, DomainData, build_boys_ed_frame, rebuild_domain_data
+from .domain_orbitals import BoysEDFrame, DomainData, build_boys_ed_frame, rebuild_domain_data
+from .smooth import orthonormalize, rebuild_frame, retained_basis, retained_projector
 
 LIS_INTERNAL_RANK_THRESHOLD = 1e-6
 
@@ -242,7 +243,6 @@ def _domain_targets(common, domains, index, frame):
     target = _physical_target_block(common, domains, index)
     cross = common.s1e[frame.extended_ao_indices] @ target
     coordinates = frame.occupied_coeff.T.conj() @ cross
-    from .smooth import orthonormalize
     return orthonormalize(coordinates, np.eye(coordinates.shape[0]))
 
 
@@ -269,7 +269,6 @@ def _build_domain_lis(mf, common, static, index, frame, occupied, virtual,
         split_occupied = (spin == 0 and frames is not None
                           and getattr(frames[spin], 'n_internal', 0) > 0)
         if full and split_occupied:
-            from .smooth import orthonormalize
             anchor = np.asarray(frames[spin].anchor)[:, target.shape[1]:]
             external = embedded.T.conj() @ common.s1e @ anchor
             external = _external_map(external, target)
@@ -297,10 +296,8 @@ def _build_domain_lis(mf, common, static, index, frame, occupied, virtual,
         # With no anchors yet, return the physical LIS for concrete frame
         # selection. Production transports the saved smooth anchors.
         if frame_selector is not None:
-            from .smooth import rebuild_frame
             coeff = rebuild_frame(coeff, common.s1e, frame_selector(coeff, common.fock))
         elif frames is not None and not split_occupied:
-            from .smooth import rebuild_frame
             coeff = rebuild_frame(coeff, common.s1e, frames[spin])
         parents.append(embedded)
         rotations.append(rotation)
@@ -365,13 +362,11 @@ def _mapped_density_space(density, mapping, internal, keep, coeff, overlap, anch
     empty = np.zeros((density.shape[0], 0), dtype=density.dtype)
     if anchor is None:
         if transport_basis:
-            from ._retained_space import retained_basis
             external = (retained_basis(tuple(int(i) for i in keep))(density)
                         if len(keep) else empty)
         else:
             external = _fixed_density_space(density, empty, keep, False)
         return np.concatenate((internal, mapping @ external), axis=1)
-    from ._retained_space import retained_projector
     projected_anchor = coeff.T.conj() @ overlap @ np.asarray(anchor.anchor)
     if getattr(anchor, 'n_internal', 0):
         if anchor.n_internal != internal.shape[1]:
@@ -472,7 +467,6 @@ def occupied_selection_rotation(mf, domains, index, frame, occupied, *,
     rotations inside that span are gauge choices. Saved labels are replayed
     when supplied, so finite differences use the same selection as CCSD(T).
     """
-    from ._retained_space import retained_basis
     occupied = np.asarray(occupied)
     full = threshold == 0 if selection is None else selection.full_occupied_space
     columns = keep = None

@@ -280,7 +280,7 @@ def _host_preprojection(common, product_values, *, columns, support, ao,
         rep_lu = scipy_linalg.lu_factor(s[np.ix_(ao, ao)], check_finite=False)
         candidate = scipy_linalg.lu_solve(rep_lu, candidate_rhs, check_finite=False)
     if selection is None:
-        threshold = (thresholds.bp_pao if completeness_threshold is None
+        threshold = (thresholds.bppdv if completeness_threshold is None
                      else completeness_threshold)
         complete = _host_keep(np.sum(candidate * candidate_rhs, axis=0), threshold)
     else:

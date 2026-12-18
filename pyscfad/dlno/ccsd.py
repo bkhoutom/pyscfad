@@ -274,7 +274,8 @@ def _bar_norm(*trees):
 
 # Reference selections and fixed-rank replay
 
-def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
+def build_static_selections(mf, mp2_static, *, lno_thresh_occ=None, lno_thresh_vir=None,
+                            thresh_occ=None, thresh_vir=None,
                             baseline_controls=None, matrix_controls=None, mp2_grid=None,
                             internal_rank_threshold=1e-6, merge_identical=True,
                             triples_laplace_points=4,
@@ -300,8 +301,10 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
         V supplies no MP2 energy and requires ``baseline_kind='global'``.
 
     Ranks and orbitals
-        Keep eigenvalues whose absolute values exceed ``thresh_occ`` and
-        ``thresh_vir`` in the corresponding orthonormal ED spaces. A zero
+        Keep eigenvalues whose absolute values exceed ``lno_thresh_occ`` and
+        ``lno_thresh_vir`` in the corresponding orthonormal ED spaces.
+        Each omitted cutoff inherits the domain preset (Normal uses 1e-5
+        and 1e-6). The older ``thresh_occ`` and ``thresh_vir`` names also work. A zero
         cutoff retains the full space. The normalized Boys targets are
         always retained. ``scale_lis_by_target_count=True`` multiplies both
         thresholds by the fragment's original number of targets.
@@ -342,7 +345,9 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
     validate_selection_basis(mf, mp2_static, correlation_auxbasis)
     identity = (None if correlation_auxbasis is None else
                 basis_identity(mf, correlation_auxbasis))
-    from .lis import LISSelections, _validate_thresholds
+    from .lis import LISSelections, _lno_cutoffs, _validate_thresholds
+    thresh_occ, thresh_vir = _lno_cutoffs(
+        mp2_static, lno_thresh_occ, lno_thresh_vir, thresh_occ, thresh_vir)
     _validate_thresholds(thresh_occ, thresh_vir, internal_rank_threshold)
     if mp2_grid is None:
         saved_grid = getattr(mp2_static, 'mp2_grid', None)
@@ -435,8 +440,8 @@ def load_static_selections(checkpoint_dir, mol, *, domain_options=None,
     """Load saved Boys/domain/LIS choices without constructing new selections.
 
     Geometry, elements, charge, spin and basis must match the checkpoint.
-    Pass requested domain settings (e.g. frozen, thresholds, boys_grouping,
-    lo_kwargs) and LIS settings (thresh_occ, thresh_vir,
+    Pass requested domain settings (e.g. frozen, preset, thresholds, boys_grouping,
+    lo_kwargs) and LIS settings (lno_thresh_occ, lno_thresh_vir,
     internal_rank_threshold, triples_laplace_points) in the two mappings to
     validate them explicitly. Omitted options use the saved configuration.
     The calculation still validates SCF/DF/SGX, solver and implementation

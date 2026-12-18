@@ -16,7 +16,7 @@ import numpy
 import scipy.linalg as scipy_linalg
 from pyscfad import numpy as np, scipy
 from pyscfad.lno import lno_base
-from ._selection import DomainSelections, _cc_groups
+from ._selection import DomainSelections, _cc_groups, _cutoff
 from .domain_orbitals import BoysEDFrame, DomainData, build_boys_ed_frame, rebuild_domain_data
 from .smooth import orthonormalize, rebuild_frame, retained_basis, retained_projector
 
@@ -74,6 +74,14 @@ class LISSelections:
     sequential_virtual: bool = False
     scale_lis_by_target_count: bool = False
     matrix_kind: str = 'W'
+
+    @property
+    def lno_thresh_occ(self):
+        return self.thresh_occ
+
+    @property
+    def lno_thresh_vir(self):
+        return self.thresh_vir
 
 
 @dataclass(frozen=True)
@@ -186,6 +194,13 @@ def _orthogonalize_lis_virtual(virtual, occupied, overlap):
     if not numpy.isfinite(pivots).all() or numpy.any(pivots ** 2 <= 1e-10):
         raise RuntimeError('LIS virtual projection loses rank; rebuild domain/LIS selections')
     return solve_triangular(chol, projected.T.conj(), lower=True).T.conj()
+
+
+def _lno_cutoffs(domains, lno_thresh_occ, lno_thresh_vir, thresh_occ, thresh_vir):
+    """An explicit cutoff on either axis overrides that axis alone."""
+    occ, vir = domains.lno_cutoffs
+    return (_cutoff('lno_thresh_occ', lno_thresh_occ, 'thresh_occ', thresh_occ, occ),
+            _cutoff('lno_thresh_vir', lno_thresh_vir, 'thresh_vir', thresh_vir, vir))
 
 
 def _validate_thresholds(thresh_occ, thresh_vir, internal_rank_threshold):
@@ -402,14 +417,18 @@ def _mapped_density_space(density, mapping, internal, keep, coeff, overlap, anch
 
 def build_fragment_lis_selection(
     mf, mp2_static, fragment_index, *, matrices, common=None,
-    frame=None, frame_fragment_index=None, thresh_occ=1e-4, thresh_vir=1e-5,
+    frame=None, frame_fragment_index=None, lno_thresh_occ=None, lno_thresh_vir=None,
+    thresh_occ=None, thresh_vir=None,
     internal_rank_threshold=LIS_INTERNAL_RANK_THRESHOLD,
 ):
     """Select LNOs from supplied occupied and virtual blocks outside AD.
 
-    A zero threshold retains the full ED parent space. Otherwise, retain
+    Omitted cutoffs inherit the domain preset. A zero threshold retains
+    the full ED parent space. Otherwise, retain
     eigenvalues whose absolute value exceeds the corresponding cutoff.
     """
+    thresh_occ, thresh_vir = _lno_cutoffs(
+        mp2_static, lno_thresh_occ, lno_thresh_vir, thresh_occ, thresh_vir)
     _validate_thresholds(thresh_occ, thresh_vir, internal_rank_threshold)
     index = _fragment_index(mp2_static, fragment_index)
     if common is None:

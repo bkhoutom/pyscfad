@@ -342,7 +342,7 @@ def _validate_molecular_inputs(manifest, mol):
 
 def load_selections(checkpoint_dir, mol, *, domain_options=None, selection_options=None):
     """Load authenticated choices and check requested settings without selection."""
-    from ._selection import (BoysDomainThresholds, _normalize_boys_grouping,
+    from ._selection import (_normalize_boys_grouping, _resolve_thresholds,
                              _validate_boys_target_groups)
     from .localization import _resolve_boys_options
 
@@ -360,7 +360,15 @@ def load_selections(checkpoint_dir, mol, *, domain_options=None, selection_optio
         lo_kwargs=domain.lo_kwargs or {}, boys_grouping=domain.boys_grouping,
         pair_energy_model=domain.pair_energy_model, frag_lolist=domain.frag_lolist,
         domain_link=domain.domain_link)
-    for name, value in (domain_options or {}).items():
+    requested = dict(domain_options or {})
+    if 'preset' in requested or 'thresholds' in requested:
+        settings, cutoffs = _resolve_thresholds(
+            requested.get('preset', 'Normal'), requested.get('thresholds'))
+        if 'preset' in requested and cutoffs != domain.lno_cutoffs:
+            raise storage.RestartMismatchError('checkpoint domain preset differs')
+        requested.pop('preset', None)
+        requested['thresholds'] = settings
+    for name, value in requested.items():
         if name == 'full_domain':
             if not isinstance(value, (bool, np.bool_)):
                 raise TypeError('full_domain must be a bool')
@@ -374,9 +382,7 @@ def load_selections(checkpoint_dir, mol, *, domain_options=None, selection_optio
             continue
         if name not in domain_values:
             raise ValueError(f'unsupported restart domain option: {name}')
-        if name == 'thresholds':
-            value = BoysDomainThresholds() if value is None else value
-        elif name == 'lo_kwargs':
+        if name == 'lo_kwargs':
             value = _resolve_boys_options(value)
         elif name == 'boys_grouping':
             value = _normalize_boys_grouping(value)
@@ -398,6 +404,7 @@ def load_selections(checkpoint_dir, mol, *, domain_options=None, selection_optio
         if len(counts) == 1:
             points = counts.pop()
     selection_values = dict(thresh_occ=lis.thresh_occ, thresh_vir=lis.thresh_vir,
+        lno_thresh_occ=lis.thresh_occ, lno_thresh_vir=lis.thresh_vir,
         matrix_kind=lis.matrix_kind, baseline_kind=saved.baseline_kind,
         sequential_virtual=lis.sequential_virtual,
         scale_lis_by_target_count=lis.scale_lis_by_target_count,

@@ -33,7 +33,7 @@ from pyscfad.tools import resource_profile
 
 from ._selection import (
     BoysDomainThresholds, DomainSelections, FragmentDomainSelection,
-    _grouping_indices, _host_array, _normalize_boys_grouping,
+    _grouping_indices, _host_array, _normalize_boys_grouping, _resolve_thresholds,
     _validate_boys_target_groups,
 )
 from .localization import _boys_atom_groups, _build_boys_targets, _resolve_boys_options
@@ -41,7 +41,7 @@ from .localization import _boys_atom_groups, _build_boys_targets, _resolve_boys_
 
 @dense_blas_scope()
 def build_domain_selections(
-    mf, *, frozen, thresholds=None, lo_kwargs=None, target_coeff=None,
+    mf, *, frozen, preset="Normal", thresholds=None, lo_kwargs=None, target_coeff=None,
     frag_lolist=None, pair_energy_model="multipole",
     boys_grouping="singleton", correlation_auxbasis=None, full_domain=False,
     mp2_laplace_points=6, mp2_grid=None, domain_link=False, atom_reference=None,
@@ -56,7 +56,10 @@ def build_domain_selections(
     Args:
         mf: Converged closed-shell density-fitted RHF reference.
         frozen: Number of frozen occupied orbitals or explicit MO indices.
-        thresholds: Optional ``BoysDomainThresholds`` for domain selection.
+        preset: Choose Loose, Normal (default), Tight or vTight. The domain
+            selection carries the matching LNO cutoffs into CCSD selection.
+        thresholds: A mapping overrides individual domain cutoffs in the preset.
+            A ``BoysDomainThresholds`` instance supplies all domain cutoffs.
         lo_kwargs: Options for Boys or lambda-Boys localization.
         target_coeff: Optional real AO coefficients of shape (nao, nocc)
             spanning the active occupied space. Columns must be orthonormal
@@ -107,9 +110,7 @@ def build_domain_selections(
     from ._solver_inputs import _integer_control
     mp2_laplace_points = _integer_control('mp2_laplace_points', mp2_laplace_points)
 
-    thresholds = BoysDomainThresholds() if thresholds is None else thresholds
-    if not isinstance(thresholds, BoysDomainThresholds):
-        raise TypeError("thresholds must be BoysDomainThresholds")
+    thresholds, lno_cutoffs = _resolve_thresholds(preset, thresholds)
     boys_grouping = _normalize_boys_grouping(boys_grouping)
     if atom_reference is not None and boys_grouping not in ("atom", "atom_singleton"):
         raise ValueError("atom_reference requires atom or atom_singleton grouping")
@@ -214,8 +215,8 @@ def build_domain_selections(
         ordered = targets[:, [int(group[0]) for group in groups]]
         compact, primary_bp, tight = (
             get_bp_domain(mol, ordered, overlap, bp_thr=cutoff, atom_order="population")
-            for cutoff in (thresholds.bp_occ, thresholds.bp_primary, thresholds.bp_ed))
-        pao_bp = get_bp_domain(mol, pao_coeff, overlap, bp_thr=thresholds.bp_pao)
+            for cutoff in (thresholds.bpcompo, thresholds.bppdo, thresholds.bpedo))
+        pao_bp = get_bp_domain(mol, pao_coeff, overlap, bp_thr=thresholds.bppdv)
         primary = get_primary_domain(mol, primary_bp, pao_bp, ao2pao)
         nfrag = len(groups)
         if full_domain:
@@ -290,7 +291,7 @@ def build_domain_selections(
                 weak_virtual, weak_coeff = _reference_pao_overlap_selection(
                     mol, pao_coeff, ao2pao, overlap,
                     parent_atoms=primary_bp[i], support_atoms=primary_bp[i],
-                    representation_atoms=primary[i], completeness_threshold=thresholds.bp_pao,
+                    representation_atoms=primary[i], completeness_threshold=thresholds.bppdv,
                     overlap_threshold=thresholds.domain_pao, occupied_for_projection=occ_span,
                     metric_threshold=thresholds.metric_rank,
                     preprojection_cache=pao_preprojections, pao_products=pao_products,
@@ -325,7 +326,7 @@ def build_domain_selections(
         target_reference_coords=_host_array(mol.atom_coords()).copy(),
         compact_bp_domain=compact, primary_bp_domain=primary_bp, tight_bp_domain=tight,
         pao_bp_domain=pao_bp, primary_domain=primary, pair_energy_model=model,
-        boys_grouping=boys_grouping, domain_link=bool(domain_link),
+        boys_grouping=boys_grouping, domain_link=bool(domain_link), lno_cutoffs=lno_cutoffs,
         mp2_grid=selected_grid, mp2_grid_diagnostics=grid_diagnostics,
         physical_groups=tuple(tuple(int(i) for i in members) for members in physical_groups),
         correlation_basis_identity=(

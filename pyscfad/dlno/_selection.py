@@ -5,8 +5,10 @@ construction and continuous orbital reconstruction use the same labels.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import numbers
+from typing import NamedTuple
 
 import jax
 import numpy
@@ -14,38 +16,113 @@ import numpy
 _PAO_ORTH_THRESHOLD = 1e-6
 
 
+class _ThresholdPreset(NamedTuple):
+    bpedo: float
+    pair_energy: float
+    lno_cutoffs: tuple[float, float]  # occupied, virtual
+
+
+# Only these four cutoffs vary. The ED MP2 auxiliary cutoff stays at 1e-3.
+_PRESETS = {
+    "loose":  _ThresholdPreset(0.9999,  3e-5, (3e-5, 3e-6)),
+    "normal": _ThresholdPreset(0.9999,  1e-5, (1e-5, 1e-6)),
+    "tight":  _ThresholdPreset(0.99995, 3e-6, (3e-6, 3e-7)),
+    "vtight": _ThresholdPreset(0.99999, 1e-6, (1e-6, 1e-7)),
+}
+_NORMAL = _PRESETS["normal"]
+
+
+def _cutoff(name, value, old_name, old_value, default):
+    """Resolve one keyword pair, keeping zero as an explicit cutoff."""
+    if value is None:
+        return default if old_value is None else old_value
+    if old_value is not None and value != old_value:
+        raise ValueError(f"conflicting cutoffs for {name} and {old_name}")
+    return value
+
+
 @dataclass(frozen=True)
 class BoysDomainThresholds:
     """Boys BP/PAO, local ED rank, and pair-screen cutoffs.
 
+    ``bpcompo``, ``bppdo`` and ``bpedo`` select compact, primary and extended
+    occupied atom lists. ``bppdv`` sets the PAO atom-list and primary-space
+    completeness. ``bpedv`` sets the extended-domain PAO completeness.
+    Historical keywords and field order are retained for saved inputs.
+
     ``pao_norm`` is the strict lower cutoff on a parent PAO's squared S norm.
     ED completeness uses squared individual projected norms with the fixed
-    1e-4 margin: ``max(0, ed_pao - 1e-4)``. ``ed_pao_rank`` is the final
+    1e-4 margin ``max(0, bpedv - 1e-4)``. ``ed_pao_rank`` is the final
     normalized local Gram cutoff, independent of occupied ``metric_rank``.
     """
 
     bp_occ: float = 0.985
     bp_primary: float = 0.999
-    bp_ed: float = 0.9998
+    bp_ed: float = _NORMAL.bpedo
     bp_pao: float = 0.98
     pao_norm: float = 1e-4
     domain_pao: float = 1e-4
     ed_pao: float = 0.995
     metric_rank: float = 1e-10
-    pair_energy: float = 5e-6
+    pair_energy: float = _NORMAL.pair_energy
     near_pair_distance: float = 3.5
     multipole_order: int = 4
     ed_pao_rank: float = 1e-6
 
-    def __post_init__(self):
-        values = (self.bp_occ, self.bp_primary, self.bp_ed, self.bp_pao,
-                  self.pao_norm, self.domain_pao, self.ed_pao, self.ed_pao_rank, self.metric_rank,
+    def __init__(self, bpcompo=None, bppdo=None, bpedo=None, bppdv=None,
+                 pao_norm=pao_norm, domain_pao=domain_pao, bpedv=None,
+                 metric_rank=metric_rank, pair_energy=pair_energy,
+                 near_pair_distance=near_pair_distance, multipole_order=multipole_order,
+                 ed_pao_rank=ed_pao_rank, *, bp_occ=None, bp_primary=None,
+                 bp_ed=None, bp_pao=None, ed_pao=None):
+        # Store each cutoff once under the name used in checkpoint digests.
+        for name, value, field, legacy in (
+            ('bpcompo', bpcompo, 'bp_occ', bp_occ),
+            ('bppdo', bppdo, 'bp_primary', bp_primary),
+            ('bpedo', bpedo, 'bp_ed', bp_ed),
+            ('bppdv', bppdv, 'bp_pao', bp_pao),
+            ('bpedv', bpedv, 'ed_pao', ed_pao),
+        ):
+            default = getattr(type(self), field)
+            object.__setattr__(self, field, _cutoff(name, value, field, legacy, default))
+        object.__setattr__(self, 'pao_norm', pao_norm)
+        object.__setattr__(self, 'domain_pao', domain_pao)
+        object.__setattr__(self, 'metric_rank', metric_rank)
+        object.__setattr__(self, 'pair_energy', pair_energy)
+        object.__setattr__(self, 'near_pair_distance', near_pair_distance)
+        object.__setattr__(self, 'multipole_order', multipole_order)
+        object.__setattr__(self, 'ed_pao_rank', ed_pao_rank)
+        self._validate()
+
+    @property
+    def bpcompo(self):
+        return self.bp_occ
+
+    @property
+    def bppdo(self):
+        return self.bp_primary
+
+    @property
+    def bpedo(self):
+        return self.bp_ed
+
+    @property
+    def bppdv(self):
+        return self.bp_pao
+
+    @property
+    def bpedv(self):
+        return self.ed_pao
+
+    def _validate(self):
+        values = (self.bpcompo, self.bppdo, self.bpedo, self.bppdv, self.bpedv,
+                  self.pao_norm, self.domain_pao, self.ed_pao_rank, self.metric_rank,
                   self.pair_energy, self.near_pair_distance)
         if not numpy.isfinite(values).all():
             raise ValueError("Boys thresholds must be finite")
-        if not 0 <= self.bp_occ <= self.bp_primary <= self.bp_ed <= 1:
-            raise ValueError("occupied BP thresholds require 0 <= bp_occ <= bp_primary <= bp_ed <= 1")
-        if not 0 <= self.bp_pao <= 1 or not 0 <= self.ed_pao <= 1:
+        if not 0 <= self.bpcompo <= self.bppdo <= self.bpedo <= 1:
+            raise ValueError("occupied BP thresholds require 0 <= bpcompo <= bppdo <= bpedo <= 1")
+        if not 0 <= self.bppdv <= 1 or not 0 <= self.bpedv <= 1:
             raise ValueError("BP/ED PAO completeness cutoffs must lie between zero and one")
         if min(self.pao_norm, self.domain_pao, self.metric_rank,
                self.pair_energy, self.near_pair_distance) < 0:
@@ -54,6 +131,22 @@ class BoysDomainThresholds:
             raise ValueError("multipole_order must be 2, 3, or 4")
         if self.ed_pao_rank <= 0:
             raise ValueError("ED PAO rank cutoff must be positive")
+
+
+def _resolve_thresholds(preset, thresholds):
+    """Resolve both selection stages before any orbital calculations."""
+    if not isinstance(preset, str) or preset.lower() not in _PRESETS:
+        raise ValueError("preset must be Loose, Normal, Tight or vTight")
+    defaults = _PRESETS[preset.lower()]
+    if isinstance(thresholds, BoysDomainThresholds):
+        return thresholds, defaults.lno_cutoffs
+    if thresholds is not None and not isinstance(thresholds, Mapping):
+        raise TypeError("thresholds must be BoysDomainThresholds or a mapping")
+    options = dict(thresholds or {})
+    if options.get('bp_ed') is None and options.get('bpedo') is None:
+        options['bpedo'] = defaults.bpedo
+    options.setdefault('pair_energy', defaults.pair_energy)
+    return BoysDomainThresholds(**options), defaults.lno_cutoffs
 
 
 @dataclass(frozen=True)
@@ -147,6 +240,7 @@ class DomainSelections:
     mp2_grid: tuple | None = None
     mp2_grid_diagnostics: dict | None = None
     domain_link: bool = False
+    lno_cutoffs: tuple[float, float] = _NORMAL.lno_cutoffs
 
     def __post_init__(self):
         # Synthetic new selections retain the historical singleton default.

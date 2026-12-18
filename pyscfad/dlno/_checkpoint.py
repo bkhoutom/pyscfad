@@ -277,6 +277,7 @@ def _encode_value(value, writer=None, *, require_registered_dataclass=True):
                 if not (type(value).__name__ == 'DomainSelections' and (
                     (field.name == 'ed_selection_pending' and not value.ed_selection_pending)
                     or (field.name == 'domain_link' and not value.domain_link)
+                    or (field.name == 'lno_cutoffs' and value.lno_cutoffs == field.default)
                     or (field.name == 'ao_atom_slices' and value.ao_atom_slices is None)))
                 # Preserve pre-override checkpoint bytes/digests for None.
                 if not (type(value).__name__ in ('DomainSelections', 'CCSDSelections')
@@ -434,7 +435,8 @@ def _decode_value(node, reader):
                 f"legacy {cls.__name__} checkpoint lacks current domain/physical fragment metadata. "
                 "Rebuild selections and checkpoints; migration is unsupported."
             )
-        optional = ({'correlation_basis_identity', 'ed_selection_pending', 'ao_atom_slices', 'domain_link'}
+        optional = ({'correlation_basis_identity', 'ed_selection_pending', 'ao_atom_slices',
+                     'domain_link', 'lno_cutoffs'}
                     if cls.__name__ == 'DomainSelections' else
                     {'ed_pao_rank'} if cls.__name__ == 'BoysDomainThresholds' else
                     {'correlation_basis_identity', 'baseline_kind'} if cls.__name__ == 'CCSDSelections' else

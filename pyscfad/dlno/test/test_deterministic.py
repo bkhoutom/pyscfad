@@ -73,8 +73,14 @@ def _check_calculation(directory):
                 e2, g2 = ccsd.value_and_grad(mol, build_mf, plan, resume=True, **options)
                 np.testing.assert_allclose(e, e2, rtol=0, atol=2e-9)
                 np.testing.assert_allclose(g.coords, g2.coords, rtol=0, atol=1e-9)
-                ccsd.load_static_selections(directory, mol,
-                                            selection_options={'triples_laplace_points': 4})
+                ccsd.load_static_selections(
+                    directory, mol, domain_options={'preset': 'Normal'},
+                    selection_options={'triples_laplace_points': 4, 'lno_thresh_occ': 1e-4,
+                                       'lno_thresh_vir': 1e-5})
+                with np.testing.assert_raises(RestartMismatchError):
+                    ccsd.load_static_selections(directory, mol, domain_options={'preset': 'Tight'})
+                with np.testing.assert_raises(RestartMismatchError):
+                    ccsd.load_static_selections(directory, mol, selection_options={'lno_thresh_occ': 0})
                 with np.testing.assert_raises(RestartMismatchError):
                     ccsd.load_static_selections(directory, mol,
                                                 selection_options={'triples_laplace_points': 5})

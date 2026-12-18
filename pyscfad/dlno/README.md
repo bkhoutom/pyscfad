@@ -30,7 +30,7 @@ def build_mf(mol):
 
 def select(mf):
     domains = dlno.build_domain_selections(mf, frozen=0)
-    return ccsd.build_static_selections(mf, domains, thresh_occ=1e-4, thresh_vir=1e-5)
+    return ccsd.build_static_selections(mf, domains)
 
 with config_update('pyscfad_scf_implicit_diff', True):
     energy, gradient = ccsd.value_and_grad(
@@ -48,6 +48,63 @@ For an energy alone, call `mf = build_mf(mol)` and then
 For domain MP2 alone, build `domains = dlno.build_domain_selections(mf, frozen=0)`
 and use `dlno.kernel(mf, domains, controls={})` or
 `dlno.value_and_grad(mol, build_mf, domains, controls={}, include_hf=True)`.
+
+## Threshold presets
+
+Choose a preset once when building the domains. Names are case-insensitive.
+**Normal** is the default. The CCSD and CCSD(T) selection step inherits
+both LNO cutoffs from the domains. The preset leaves the localization,
+grouping, density matrix and sequential selection options unchanged.
+
+| Meaning | Keyword | Loose | Normal | Tight | vTight |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Compact occupied BP | `bpcompo` | 0.985 | 0.985 | 0.985 | 0.985 |
+| Primary occupied BP | `bppdo` | 0.999 | 0.999 | 0.999 | 0.999 |
+| Extended occupied BP | `bpedo` | 0.9999 | 0.9999 | 0.99995 | 0.99999 |
+| PAO atom-list BP | `bppdv` | 0.98 | 0.98 | 0.98 | 0.98 |
+| Strong-pair cutoff (Eh) | `pair_energy` | 3e-5 | 1e-5 | 3e-6 | 1e-6 |
+| ED MP2 auxiliary cutoff (Eh) | `mp2_aux_svd_tol` | 1e-3 | 1e-3 | 1e-3 | 1e-3 |
+| Occupied LNO cutoff | `lno_thresh_occ` | 3e-5 | 1e-5 | 3e-6 | 1e-6 |
+| Virtual LNO cutoff | `lno_thresh_vir` | 3e-6 | 1e-6 | 3e-7 | 1e-7 |
+
+BP denotes Boughton–Pulay completeness. The separate extended-domain
+PAO completeness `bpedv` stays at 0.995 for every preset. The dimensionless
+LNO cutoffs in the table apply to D densities. W and V use different
+eigenvalue scales. Choose cutoffs appropriate for the selected matrix.
+
+```python
+domains = dlno.build_domain_selections(
+    mf, frozen=0, preset="Tight", boys_grouping="atom_singleton")
+plan = ccsd.build_static_selections(
+    mf, domains, matrix_kind="D", sequential_virtual=True)
+```
+
+Pass a mapping such as `thresholds={"pair_energy": 5e-6}` to override an
+individual domain cutoff. A `BoysDomainThresholds` object supplies **all**
+domain cutoffs. Pass `lno_thresh_occ` or `lno_thresh_vir` to
+`build_static_selections` to override either LNO cutoff independently.
+Zero retains that entire space. Pass an explicit `mp2_aux_svd_tol` to
+materialization and evaluation consistently. Zero or `None` disables it.
+
+### Archived inputs
+
+The old BP keywords `bp_occ`, `bp_primary`, `bp_ed`, `bp_pao` and `ed_pao`
+remain aliases for `bpcompo`, `bppdo`, `bpedo`, `bppdv` and `bpedv`,
+respectively. The LNO aliases `thresh_occ` and `thresh_vir` still work.
+Conflicting values for two spellings raise an error. Checkpoints and
+dataclass operations such as `asdict` and `replace` retain the old field names.
+
+Calculations that omitted domain thresholds now use Normal. To reproduce
+the earlier D-density reference settings, specify the former values.
+
+```python
+domains = dlno.build_domain_selections(
+    mf, frozen=0, boys_grouping="atom_singleton",
+    thresholds={"bpedo": 0.9998, "pair_energy": 5e-6})
+plan = ccsd.build_static_selections(
+    mf, domains, matrix_kind="D", sequential_virtual=True,
+    lno_thresh_occ=1e-4, lno_thresh_vir=1e-5)
+```
 
 ## Reusing selections and calculations
 

@@ -476,7 +476,7 @@ def _local_ed_pao_space(common, parent, ao, occupied, thresholds, *, selection=N
                         projected=None):
     """Select/replay individual PAOs with one local Gram rank decomposition.
 
-    The squared ED norm must be at least ``max(0, ed_pao - 1e-4)``; hence
+    The squared ED norm must be at least ``max(0, bpedv - 1e-4)``, so
     the default .995 accepts .9949. ``ed_pao_rank`` applies to the Gram of
     individually normalized projected columns. ED MP2 retains their small
     occupied overlap; cross-orthogonalization is deferred to the LIS.
@@ -492,7 +492,7 @@ def _local_ed_pao_space(common, parent, ao, occupied, thresholds, *, selection=N
     host_norm2 = _host_array(jax.lax.stop_gradient(norm2))
     if not numpy.isfinite(host_norm2).all():
         raise RuntimeError('nonfinite individual ED PAO completeness; rebuild domains')
-    cutoff = max(0., thresholds.ed_pao - _ED_PAO_COMPLETENESS_MARGIN)
+    cutoff = max(0., thresholds.bpedv - _ED_PAO_COMPLETENESS_MARGIN)
     complete = numpy.flatnonzero((host_norm2 >= cutoff)
                                  & (host_norm2 > thresholds.metric_rank)).astype(numpy.int32)
     if selection is not None:

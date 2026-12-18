@@ -37,7 +37,8 @@ def resolve_mp2_grid(grid=None):
         if values.ndim != 1 or not values.size or not np.isfinite(values).all():
             raise ValueError(f'{name} must be a nonempty finite real vector')
         result[name] = values
-    if result['laplace_roots'].shape != result['laplace_weights'].shape or np.any(result['laplace_roots'] < 0):
+    roots, weights = result['laplace_roots'], result['laplace_weights']
+    if roots.shape != weights.shape or np.any(roots < 0):
         raise ValueError('Laplace roots/weights must match and roots must be nonnegative')
     return result
 
@@ -229,7 +230,7 @@ def make_laplace_grid(occupied=None, virtual=None, *, kind="default", points=6,
 
 
 def build_mp2_grid(occupied, virtual, *, grid=None, points=6):
-    """Fit one global MP2/W grid, or save an explicit override with diagnostics.
+    """Fit one global MP2 and D/W grid, or save an explicit override with diagnostics.
 
     Returned metadata is scientific and reproducible: timing is deliberately
     omitted so repeated selection at the same reference can resume checkpoints.

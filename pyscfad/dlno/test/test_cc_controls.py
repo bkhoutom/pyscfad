@@ -44,7 +44,7 @@ def test_restart_restores_projected_correction_and_host_gradients(tmp_path):
         0, e_mp2_lis=-.1, e_ccsd=-.15, e_triples=-.01,
         matrix_energy_diagnostic=-.12, triples_method='deterministic')
     progress = dict(energy=-.2, baseline_energy=-.14, weak_energy=-.02,
-                    variance=0., mf_bar=np.eye(2), common_bar=np.ones(3))
+                    mf_bar=np.eye(2), common_bar=np.ones(3))
     options = dict(method='dlno-ccsd', scientific_payload={'ccsd_t': True})
     writer = RestartManager(tmp_path, **options)
     try:
@@ -115,7 +115,7 @@ def test_two_fragment_response_uses_one_preparation_pullback(monkeypatch):
 
     def run(x, with_grad=False):
         state = dict(mf=jnp.asarray(x), common=jnp.asarray(-x / 2), energy=0.,
-                     variance=0., mf_bar=0., common_bar=0.)
+                     mf_bar=0., common_bar=0.)
         rows = ccsd._run_group(state, static, group, {}, {'threads': 1},
                                with_grad=with_grad, verbose_imp=0, ccsd_t=True,
                                vvvv_direct=True)
@@ -128,3 +128,17 @@ def test_two_fragment_response_uses_one_preparation_pullback(monkeypatch):
     assert len(pullbacks) == 1
     np.testing.assert_allclose(state['mf_bar'] - .5 * state['common_bar'],
                                expected, atol=2e-9, rtol=2e-7)
+
+
+def test_deterministic_total_needs_only_energy_components():
+    """Energy accounting and the compatibility error field need no sampling state."""
+    reference = SimpleNamespace(e_tot=-2., verbose=0)
+    state = dict(mf=reference, energy=-.25, baseline_energy=-.125, weak_energy=0.)
+    static = SimpleNamespace(lis_static=SimpleNamespace(matrix_kind='D'))
+    fragment = ccsd.FragmentComponents(
+        0, e_mp2_lis=-.125, e_ccsd=-.25, e_triples=0., matrix_energy_diagnostic=-.125)
+    total, parts = ccsd._finish(state, static, [fragment], with_grad=False,
+                                include_hf=True, return_components=True)
+    assert total == -2.25
+    assert parts.e_corr == -.25
+    assert parts.baseline_standard_error == parts.triples_standard_error == 0.

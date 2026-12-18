@@ -33,19 +33,12 @@ class _MatrixReplay:
     memory_warned: set = field(default_factory=set, compare=False, repr=False)
 
 
-def _matrix_kernel_version(extension):
-    version = getattr(extension, "matrix_kernel_version", None)
-    if not isinstance(version, str) or not version:
-        raise ImportError("rebuild pyscfad/cc/cpp for native D/W matrices")
-    return version
-
-
-def _matrix_extension(settings, matrix_kind='W'):
-    from . import _native_mp2
-
-    if settings.get('mode', 'deterministic') != 'deterministic':
-        raise ValueError('matrix mode must be deterministic')
-    return _native_mp2
+def _density_diagnostics(occupied, virtual):
+    """Retain zero error fields for consumers of the original density API."""
+    return dict(occupied_frobenius_se=0., virtual_frobenius_se=0.,
+                occupied_standard_error=np.zeros_like(occupied),
+                virtual_standard_error=np.zeros_like(virtual),
+                occupied_target_met=True, virtual_target_met=True, production_draws=0)
 
 
 def _matrix_batch_controls(settings, seed):
@@ -125,9 +118,11 @@ def solve_matrices(inputs, metadata, controls, *, matrix_kind="W", aux_offsets=N
     seeds = [_stream_seed(settings["global_seed"], metadata.get("fragment_id", 0), batch)
              for batch in range(len(target_batches))]
     saved_metadata["effective_seeds"] = seeds
-    extension = (_matrix_extension(settings, matrix_kind)
-                 if target_batches else None)
-    native_version = _matrix_kernel_version(extension) if extension else "empty_matrix_v2"
+    if target_batches:
+        from . import _native_mp2
+        native_version = _native_mp2.matrix_kernel_version
+    else:
+        native_version = "empty_matrix_v2"
     saved_metadata["native_version"] = native_version
     saved_metadata["native_options"] = []
     result = {"energy": np.float64(0.), "occupied": np.zeros((nocc, nocc)),
@@ -135,16 +130,11 @@ def solve_matrices(inputs, metadata, controls, *, matrix_kind="W", aux_offsets=N
               "metadata": saved_metadata, "controls": deepcopy(settings)}
     plans, batch_diagnostics = [], []
     native_timings = {}
-    variance = {name: 0. for name in ("energy", "occupied", "virtual")}
-    matrix_variance = {name: np.zeros_like(result[name]) for name in ("occupied", "virtual")}
-    production_draws = 0
-    native_kwargs = {"aux_offsets": offsets}
-    if matrix_kind == "D":
-        native_kwargs["matrix_kind"] = matrix_kind
     for targets_in_batch, seed in zip(target_batches, seeds):
         native_controls = _matrix_batch_controls(settings, seed)
-        local = extension.solve_matrices(*(arrays[key] for key in ARRAY_NAMES),
-                                         targets_in_batch, native_controls, **native_kwargs)
+        local = _native_mp2.solve_matrices(
+            *(arrays[key] for key in ARRAY_NAMES), targets_in_batch, native_controls,
+            aux_offsets=offsets, matrix_kind=matrix_kind)
         validate_matrix_result(local, arrays, matrix_kind=matrix_kind)
         for name in ("energy", "occupied", "virtual"):
             result[name] += local[name]
@@ -154,31 +144,20 @@ def solve_matrices(inputs, metadata, controls, *, matrix_kind="W", aux_offsets=N
         if diagnostics["native_version"] != native_version:
             raise ValueError("matrix result native version changed during forward")
         saved_metadata["native_options"].append(deepcopy(diagnostics["effective_options"]))
-        for name in ("energy", "occupied", "virtual"):
-            key = "energy_standard_error" if name == "energy" else name+"_frobenius_se"
-            variance[name] += float(diagnostics[key])**2
-        for name in ("occupied", "virtual"):
-            matrix_variance[name] += np.square(diagnostics.pop(name+"_standard_error"))
-        production_draws += int(diagnostics.get("production_draws", 0))
-        # Keep summaries and the small replay, never each batch's tensor outputs.
+        # Keep only the small replay and scalar diagnostics for each batch.
         batch_diagnostics.append(diagnostics)
-        plan = local["replay"]
-        plans.append(plan)
+        plans.append(local['replay'])
     diagnostics = {
         "mode": settings["mode"], "matrix_kind": matrix_kind,
         "batch_count": len(plans), "batch_seeds": seeds,
-        "batches": batch_diagnostics, "production_draws": production_draws,
+        "batches": batch_diagnostics,
         "memory_estimate_bytes": estimate, "current_rss_mb": resident_mb,
         "estimated_process_peak_mb": None if peak_bytes is None else peak_bytes/1e6,
         "uncertainty_convention": "independent_batch_sum",
-        "energy_standard_error": math.sqrt(variance["energy"]),
+        "energy_standard_error": 0.,
         "native_timings": native_timings,
+        **_density_diagnostics(result['occupied'], result['virtual']),
     }
-    for name in ("occupied", "virtual"):
-        se = math.sqrt(variance[name])
-        diagnostics[name+"_frobenius_se"] = se
-        diagnostics[name+"_standard_error"] = np.sqrt(matrix_variance[name])
-        diagnostics[name+"_target_met"] = True
     result["diagnostics"] = diagnostics
     if native_timings:
         resource_profile.checkpoint('dlno.matrix.native_forward_timings',
@@ -223,21 +202,20 @@ def solve_orbital_matrices(inputs, fragments, controls):
         forwards = tuple(solve_matrices(arrays, dict(fragment_id=i, target_indices=selected),
                                         settings, aux_offsets=offsets) for i, selected in fragments)
         return OrbitalMatrices(forwards, metadata, settings, offsets, fingerprint, ())
-    extension = _matrix_extension(settings)
-    if not hasattr(extension, 'solve_orbital_matrices'):
-        raise ImportError('rebuild pyscfad/cc/cpp for atom_singleton orbital W support')
+    from . import _native_mp2
     size = settings['target_batch_size'] or len(targets)
     forwards, batches = [], []
     for first in range(0, len(targets), size):
         selected = targets[first:first+size]
         _check_matrix_memory(arrays, len(selected), settings, offsets, output_count=len(selected))
         native_controls = _matrix_batch_controls(settings, settings['global_seed'])
-        local = extension.solve_orbital_matrices(*(arrays[key] for key in ARRAY_NAMES),
-            selected, native_controls, aux_offsets=offsets)
+        local = _native_mp2.solve_orbital_matrices(
+            *(arrays[key] for key in ARRAY_NAMES), selected, native_controls, aux_offsets=offsets)
         if len(local) != len(selected):
             raise ValueError('native orbital matrix count mismatch')
         batches.append((first, len(local), local[0]['replay']))
         for slot, forward in enumerate(local, first):
+            forward['diagnostics'].update(_density_diagnostics(forward['occupied'], forward['virtual']))
             validate_matrix_result(forward, arrays)
             forward['metadata'] = dict(fragment_id=fragments[slot][0],
                                        target_indices=(targets[slot],))
@@ -251,8 +229,7 @@ def pullback_orbital_matrices(inputs, batch, matrix_bars, *, energy_bar=1.):
     """Consume labeled W seeds after all CC reverses; return one input bar tree.
 
     Each target's MP2 energy has the supplied scalar seed (zero with a global
-    baseline). Arbitrary W seeds stay
-    separate until their target-specific contractions have been reversed.
+    baseline). Keep the W seeds separate until reversing each target.
     """
     if not isinstance(batch, OrbitalMatrices):
         raise TypeError('orbital reverse requires its forward batch')
@@ -281,13 +258,14 @@ def pullback_orbital_matrices(inputs, batch, matrix_bars, *, energy_bar=1.):
                     occupied_bar=bars['occupied'], virtual_bar=bars['virtual'])
                    for forward, bars in zip(batch.forwards, matrix_bars))
     else:
-        extension = _matrix_extension(batch.controls)
+        from . import _native_mp2
+
         def native_packets():
             for first, count, replay in batch.batches:
                 _check_matrix_memory(arrays, count, batch.controls, batch.aux_offsets,
                                      stage='reverse', output_count=count)
                 seeds = matrix_bars[first:first+count]
-                yield extension.pullback_orbital_matrices(
+                yield _native_mp2.pullback_orbital_matrices(
                     *(arrays[key] for key in ARRAY_NAMES), replay, [energy_bar] * count,
                     [np.ascontiguousarray(b['occupied']) for b in seeds],
                     [np.ascontiguousarray(b['virtual']) for b in seeds])
@@ -304,7 +282,7 @@ def pullback_orbital_matrices(inputs, batch, matrix_bars, *, energy_bar=1.):
 
 
 def pullback_matrices(inputs, forward, *, energy_bar, occupied_bar, virtual_bar):
-    """Replay production plans and return already-seeded foo/fvv/B bars."""
+    """Replay the selected batches and return seeded Fock and DF cotangents."""
     validate_full_inputs(inputs)
     validate_matrix_result(forward, inputs)
     if forward.get('matrix_kind') == 'V':
@@ -319,10 +297,10 @@ def pullback_matrices(inputs, forward, *, energy_bar, occupied_bar, virtual_bar)
         replay.aux_offsets, matrix_kind=matrix_kind)
     if fingerprint != replay.fingerprint:
         raise ValueError("matrix replay fingerprint changed: inputs, frame, kind or controls differ")
-    extension = (_matrix_extension(forward['controls'], matrix_kind)
-                 if replay.batches else None)
-    if extension and _matrix_kernel_version(extension) != replay.native_version:
-        raise ValueError("matrix replay native version differs from the loaded extension")
+    if replay.batches:
+        from . import _native_mp2
+        if _native_mp2.matrix_kernel_version != replay.native_version:
+            raise ValueError("matrix replay native version differs from the loaded extension")
     seed = np.asarray(energy_bar)
     if seed.shape != () or not np.isfinite(seed):
         raise ValueError("energy_bar must be a finite scalar")
@@ -343,16 +321,12 @@ def pullback_matrices(inputs, forward, *, energy_bar, occupied_bar, virtual_bar)
     arrays = host_inputs(inputs)
     total = None
     native_timings = {}
-    timed_pullback = getattr(extension, 'pullback_matrices_with_timings', None)
     for plan in replay.batches:
-        arguments = (*(arrays[key] for key in ARRAY_NAMES), plan,
-                     float(seed), seeds["occupied"], seeds["virtual"])
-        if timed_pullback is None:
-            bars = extension.pullback_matrices(*arguments)
-        else:
-            bars, timings = timed_pullback(*arguments)
-            for name, seconds in timings.items():
-                native_timings[name] = native_timings.get(name, 0.) + float(seconds)
+        bars, timings = _native_mp2.pullback_matrices_with_timings(
+            *(arrays[key] for key in ARRAY_NAMES), plan,
+            float(seed), seeds["occupied"], seeds["virtual"])
+        for name, seconds in timings.items():
+            native_timings[name] = native_timings.get(name, 0.) + float(seconds)
         validate_input_cotangents(bars, arrays)
         if total is None:
             total = bars
@@ -374,8 +348,8 @@ def begin_sequential_matrices(inputs, metadata, controls, *, matrix_kind="W"):
     """Occupied W/D and a workspace for occupied-conditioned virtual W/D.
 
     Deterministic matrix construction. All target amplitudes are retained
-    until their common occupied space has been selected; no DF or Laplace
-    work is repeated in the second stage. The energy remains full-ED MP2.
+    until the common occupied space is selected. The virtual step reuses
+    the DF factors and Laplace intermediates. The energy remains full-ED MP2.
     """
     from ._memory import assess_memory
     if matrix_kind not in ('W', 'D'):
@@ -393,11 +367,12 @@ def begin_sequential_matrices(inputs, metadata, controls, *, matrix_kind="W"):
                   configured_mb=settings.get('memory_limit_mb'),
                   unavoidable_bytes=retained_bytes)
     arrays = host_inputs(inputs)
-    extension = _matrix_extension(settings)
+    from . import _native_mp2
     native_controls = _matrix_batch_controls(settings, settings['global_seed'])
     with blas_threads(1):
-        result = extension.begin_sequential_matrices(
+        result = _native_mp2.begin_sequential_matrices(
             *(arrays[k] for k in ARRAY_NAMES), targets, native_controls, matrix_kind=matrix_kind)
+    result['diagnostics'].update(_density_diagnostics(result['occupied'], result['virtual']))
     result['matrix_kind'] = matrix_kind
     return result
 
@@ -523,12 +498,10 @@ def _solve_v(inputs, metadata, controls):
         kb = (k @ x).reshape(b.shape)
         vo = _symmetrize(np.einsum('Pja,Pka->jk', b, kb))
         vv = _symmetrize(vv + .5 * np.einsum('Pja,Pjc->ac', b, kb))
-    diagnostics = dict(mode='deterministic', matrix_kind='V',
-        native_version=V_MATRIX_KERNEL_VERSION, threads=settings['threads'],
-        occupied_frobenius_se=0., virtual_frobenius_se=0.,
-        occupied_standard_error=np.zeros_like(vo), virtual_standard_error=np.zeros_like(vv),
-        occupied_target_met=True, virtual_target_met=True,
-        memory_estimate_bytes=memory, production_draws=0,
+    diagnostics = dict(
+        mode='deterministic', matrix_kind='V', native_version=V_MATRIX_KERNEL_VERSION,
+        threads=settings['threads'], memory_estimate_bytes=memory,
+        **_density_diagnostics(vo, vv),
         native_timings={'contraction_seconds': perf_counter() - started})
     fingerprint = matrix_request_fingerprint(inputs, metadata, settings, None, matrix_kind='V')
     result = dict(occupied=vo, virtual=vv, matrix_kind='V', diagnostics=diagnostics,

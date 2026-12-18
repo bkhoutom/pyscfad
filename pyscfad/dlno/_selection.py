@@ -103,6 +103,11 @@ class FragmentDomainSelection:
     virtual_anchor_columns: tuple[int, ...] | None = None
 
     @property
+    def boys_indices(self):
+        """Boys columns stored under the historical checkpoint field."""
+        return self.iao_indices
+
+    @property
     def has_weak_screen(self):
         return self.weak_virtual is not None
 

@@ -36,7 +36,7 @@ from .domain_orbitals import (
 from .domains import SelectionResponse, _extract_active_indices, build_domain_selections, lookup
 from .local_df import (
     apply_selected_pullback, basis_kwargs, can_reuse_scf_df,
-    compress_ov, configure_cache, normalize_tolerance, prepare_boys_group_inputs,
+    compress_ov, configure_cache, normalize_tolerance, prepare_inputs,
     project_ad_inputs, project_host_inputs, validate_selection_basis,
 )
 from .weak_pairs import weak_pair_energy_and_grad, weak_pair_energy_sum, weak_pair_indices
@@ -77,7 +77,7 @@ def _validate_static(static):
     if mask.shape != (nocc, nocc) or not numpy.diag(mask).all():
         raise ValueError("strong_mask must contain every target in its own domain")
     for index, fragment in enumerate(static.fragments):
-        if not numpy.array_equal(fragment.iao_indices, groups[index]):
+        if not numpy.array_equal(fragment.boys_indices, groups[index]):
             raise ValueError("fragment target does not match the singleton partition")
         partners = numpy.asarray(fragment.strong_fragments)
         if (partners.ndim != 1 or partners.dtype.kind not in "iu"
@@ -87,10 +87,10 @@ def _validate_static(static):
 
 def _validate_reference(mf, static, *, correlation_auxbasis=None):
     validate_selection_basis(mf, static, correlation_auxbasis)
-    _active_indices(mf, static.frozen)
+    active = _active_indices(mf, static.frozen)
     for name, expected in zip(
         ("active_occ_indices", "active_vir_indices", "pao_projected_out_indices"),
-        _extract_active_indices(mf, static.frozen),
+        active,
     ):
         if not numpy.array_equal(getattr(static, name), expected):
             raise ValueError(f"saved {name} does not match this SCF/frozen setting")
@@ -218,7 +218,7 @@ def _initialize(mf, static, controls, *, with_grad, scf_pullback=None,
             "mp2_aux_svd_tol": mp2_aux_svd_tol,
             "common": common, "common_pullback": common_pullback,
             "scf_pullback": scf_pullback, "mf_bar": mf_bar, "common_bar": common_bar,
-            "energy": np.zeros((), dtype=common.s1e.dtype), "variance": 0.0,
+            "energy": np.zeros((), dtype=common.s1e.dtype),
             "weak_pairs": tuple(weak_pair_indices(static)), "_prepared_weak": pending,
             "_prepared_weak_energy": pending_energy}
 
@@ -248,6 +248,16 @@ def _prepare(state, static, group, controls, with_grad, *, return_frame=False):
     return (inputs, host, pullback, *frame)
 
 
+def _check_preparation(state, static, index, controls, with_grad, *, shared_factor=False):
+    """Check the resolved ED size before allocating its local density factors."""
+    state['_prepared_domain_static'] = static
+    check_domain_memory(
+        state['mf'], static, index, with_grad=with_grad, shared_factor=shared_factor,
+        virtual_block_size=controls.get('virtual_block_size', 16),
+        target_batch_size=controls.get('target_batch_size', 1), threads=controls.get('threads'),
+        **basis_kwargs(state.get('correlation_auxbasis')))
+
+
 def _prepare_uncompressed(state, static, group, controls, with_grad, *, return_frame=False):
     """Prepare a domain, optionally exposing its frame and combined VJP.
 
@@ -259,19 +269,12 @@ def _prepare_uncompressed(state, static, group, controls, with_grad, *, return_f
     if not return_frame:
         return _prepare_host_domain(state, static, group, controls, with_grad)
     if static.fragments[group.representative_index].strong_virtual is None and static.ed_selection_pending:
-        return _prepare_planned_domain(state, static, group, controls, with_grad,
-                                       return_frame=return_frame)
-    state['_prepared_domain_static'] = static
-    check_domain_memory(state["mf"], static, group.representative_index,
-                        with_grad=with_grad,
-                        virtual_block_size=controls.get("virtual_block_size", 16),
-                        target_batch_size=controls.get("target_batch_size", 1),
-                        threads=controls.get("threads"),
-                        **basis_kwargs(state.get("correlation_auxbasis")))
+        return _prepare_planned_domain(state, static, group, controls, with_grad)
+    _check_preparation(state, static, group.representative_index, controls, with_grad)
 
     def prepare(mf, common):
-        return prepare_boys_group_inputs(
-            mf, common, static, group, return_frame=True,
+        return prepare_inputs(
+            mf, common, static, group.representative_index, return_frame=True,
             **basis_kwargs(state.get("correlation_auxbasis")))
 
     with warnings.catch_warnings():
@@ -308,16 +311,11 @@ def _prepare_host_domain(state, static, group, controls, with_grad):
         else:
             values, (frame, labels) = select(state['common'])
     resolved = resolve_group(static, group, labels) if pending else static
-    state['_prepared_domain_static'] = resolved
     if pending:
         lib.logger.info(state['mf'], 'DLNO domain %d prepared: AO %d; occupied %d; virtual %d',
                         index, len(frame.extended_ao_indices), values[1].shape[1],
                         values[2].shape[1])
-    check_domain_memory(state['mf'], resolved, index, with_grad=with_grad,
-        virtual_block_size=controls.get('virtual_block_size', 16), mode='deterministic',
-        shared_factor=True,
-        target_batch_size=controls.get('target_batch_size', 1), threads=controls.get('threads'),
-        **basis_kwargs(state.get('correlation_auxbasis')))
+    _check_preparation(state, resolved, index, controls, with_grad, shared_factor=True)
     inputs, input_pullback = project_host_inputs(
         state['mf'], *values, frame.extended_atoms,
         aux_atoms=resolved.fragments[index].pao_center_atoms, group=index,
@@ -333,9 +331,10 @@ def _prepare_host_domain(state, static, group, controls, with_grad):
     return inputs, host_inputs(inputs, native_factors=True), pullback
 
 
-def _prepare_planned_domain(state, static, group, controls, with_grad, *, return_frame=False):
+def _prepare_planned_domain(state, static, group, controls, with_grad):
     """Select one ED, check its actual size, then project without frame replay."""
     index = group.representative_index
+
     def select(common):
         frame, labels = select_boys_ed_frame(common, static, index)
         return (frame.occupied_coeff, frame.virtual_coeff), (frame, labels)
@@ -346,16 +345,12 @@ def _prepare_planned_domain(state, static, group, controls, with_grad, *, return
         else:
             coefficients, (frame, labels) = select(state['common'])
     resolved = resolve_group(static, group, labels)
-    state['_prepared_domain_static'] = resolved
     lib.logger.info(state['mf'], 'DLNO domain %d prepared: AO %d; occupied %d; virtual %d',
                     index, len(frame.extended_ao_indices), coefficients[0].shape[1],
                     coefficients[1].shape[1])
-    check_domain_memory(state['mf'], resolved, index, with_grad=with_grad,
-                        virtual_block_size=controls.get('virtual_block_size', 16),
-                        target_batch_size=controls.get('target_batch_size', 1),
-                        threads=controls.get('threads'),
-                        **basis_kwargs(state.get('correlation_auxbasis')))
+    _check_preparation(state, resolved, index, controls, with_grad)
     ao, atoms = frame.extended_ao_indices, frame.extended_atoms
+
     def project(mf, common, co, cv):
         return project_ad_inputs(
             mf, common.fock[numpy.ix_(ao, ao)], co, cv, atoms,
@@ -367,7 +362,7 @@ def _prepare_planned_domain(state, static, group, controls, with_grad, *, return
         if with_grad:
             inputs, input_pullback = jax.vjp(project, state['mf'], state['common'], *coefficients)
             def pullback(seed):
-                packet_bar, extra = seed if return_frame else (seed, None)
+                packet_bar, extra = seed
                 mf_bar, common_bar, co_bar, cv_bar = input_pullback(packet_bar)
                 if extra is not None:
                     co_bar, cv_bar = co_bar + extra[0], cv_bar + extra[1]
@@ -376,17 +371,7 @@ def _prepare_planned_domain(state, static, group, controls, with_grad, *, return
         else:
             inputs, pullback = project(state['mf'], state['common'], *coefficients), None
     jax.block_until_ready(inputs)
-    if return_frame:
-        return inputs, host_inputs(inputs), pullback, frame
-    return inputs, host_inputs(inputs), pullback
-
-
-def _solve_local(inputs, metadata, controls, *, with_grad, aux_offsets):
-    from . import _native_mp2
-
-    return _native_mp2.solve_selected(
-        *(inputs[key] for key in ARRAY_NAMES), tuple(metadata['target_indices']),
-        controls, aux_offsets=aux_offsets, with_grad=with_grad)
+    return inputs, host_inputs(inputs), pullback, frame
 
 
 def solve(inputs, metadata, controls, *, with_grad=True, aux_offsets=None):
@@ -395,17 +380,12 @@ def solve(inputs, metadata, controls, *, with_grad=True, aux_offsets=None):
         raise ValueError("metadata and controls must be dictionaries")
     validate_scalar_controls(controls)
     arrays = host_inputs(inputs, native_factors=True)
-    if aux_offsets is None:
-        group_size = controls.get('auxiliary_group_size', 32)
-        if (not isinstance(group_size, (int, numpy.integer))
-                or isinstance(group_size, (bool, numpy.bool_)) or group_size <= 0):
-            raise ValueError('auxiliary_group_size must be a positive integer')
-        naux = arrays['B'].shape[0]
-        aux_offsets = numpy.asarray([*range(0, naux, int(group_size)), naux]
-                                    if naux else [0, 0], dtype=numpy.int64)
+    from . import _native_mp2
+
     seed = _stream_seed(controls.get('global_seed', 0), metadata.get('fragment_id', 0))
-    result = _solve_local(arrays, metadata, dict(controls, global_seed=seed),
-                          with_grad=with_grad, aux_offsets=aux_offsets)
+    result = _native_mp2.solve_selected(
+        *(arrays[key] for key in ARRAY_NAMES), tuple(metadata['target_indices']),
+        dict(controls, global_seed=seed), aux_offsets=aux_offsets, with_grad=with_grad)
     validate_full_result(result, arrays, with_grad=with_grad)
     result['metadata'] = dict(result.get('metadata', {}), **metadata,
                               global_seed=int(controls.get('global_seed', 0)),
@@ -441,7 +421,6 @@ def accumulate_global_mp2(state, static, controls, *, with_grad):
             scf_response._add_bars(state, mf_bar, common_bar)
         state['energy'] = state['energy'] + result['energy']
         state['baseline_energy'] = state.get('baseline_energy', 0.) + float(result['energy'])
-        state['variance'] += float(result['energy_standard_error']) ** 2
         jax.block_until_ready((state['energy'], state['mf_bar'], state['common_bar']))
 
 
@@ -515,14 +494,7 @@ def _run_serial(initializer, static, controls, *, with_grad, include_hf=False,
                            with_grad=with_grad) as shared:
             with resource_profile.section('dlno.domain.prepare'):
                 inputs, host, pullback = _prepare(state, static, group, controls, with_grad)
-            metadata = {"fragment_id": fragment_id, "target_indices": group.target_indices,
-                        "fragment_indices": group.fragment_indices,
-                        "global_target_orbitals": tuple(int(static.frag_lolist[i][0])
-                                                        for i in group.fragment_indices),
-                        "budget": {"total_tolerance": None,
-                                   "effective_tolerance": None,
-                                   "original_target_count": len(static.fragments),
-                                   "group_count": len(groups)}}
+            metadata = dict(fragment_id=fragment_id, target_indices=group.target_indices)
             with resource_profile.section('dlno.domain.native'):
                 result = solve(host, metadata, controls, with_grad=with_grad)
             with resource_profile.section('dlno.domain.input_pullback'):
@@ -531,7 +503,6 @@ def _run_serial(initializer, static, controls, *, with_grad, include_hf=False,
                         state, *apply_selected_pullback(pullback, inputs, result))
                 state['mf_bar'] = _finish_mp2_df(shared, state['mf_bar'])
                 state['energy'] = state['energy'] + result['energy']
-                state['variance'] += float(result['energy_standard_error']) ** 2
                 jax.block_until_ready((state['energy'], state['mf_bar'], state['common_bar']))
         del inputs, host, pullback, result
         _release_memory('after_domain', state['energy'], state['mf_bar'], state['common_bar'],
@@ -564,7 +535,7 @@ def _shared_grouping(static, boys_grouping, frozen, comm, lo_kwargs=None, domain
 
 
 def _active_indices(mf, frozen):
-    """Validate restricted DF and frozen spaces before inherited selection."""
+    """Validate a closed-shell reference and return occupied, virtual and excluded indices."""
     if getattr(mf, "with_df", None) is None:
         raise ValueError("DLNO requires a density-fitted SCF object")
     if not getattr(mf, "converged", False):
@@ -598,17 +569,16 @@ def _active_indices(mf, frozen):
         frozen = [int(i) for i in values]
     else:
         raise TypeError("frozen must be None, an integer, or an integer MO index list")
-    occupied, virtual, _ = _extract_active_indices(mf, frozen)
-    return occupied, virtual
+    return _extract_active_indices(mf, frozen)
 
 
 def _empty_reference(mf, frozen, *, with_grad, scf_pullback=None):
     """Skip correlation work when freezing removes an entire active space."""
-    occupied, virtual = _active_indices(mf, frozen)
+    occupied, virtual, _ = _active_indices(mf, frozen)
     if len(occupied) and len(virtual):
         return None
     return dict(empty=True, mf=mf, scf_pullback=scf_pullback,
-                energy=np.zeros((), dtype=mf.mo_coeff.dtype), variance=0.0,
+                energy=np.zeros((), dtype=mf.mo_coeff.dtype),
                 mf_bar=scf_response.zero_mf_cotangent(mf, mf.mo_coeff.dtype) if with_grad else None)
 
 
@@ -693,10 +663,9 @@ def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=Non
     a detached, phase-fixed reference after the single differentiated SCF,
     and returns fixed ``DomainSelections``. AO overlap/Fock data are built
     once and shared by selection and differentiable common preparation.
-    Selection-only mutations cannot
-    change the live SCF tree retained by its pullback. ``static`` and
+    Selection leaves the live SCF tree retained by its pullback unchanged. ``static`` and
     ``build_static`` are mutually exclusive. Explicit ``boys_grouping`` uses neither.
-    Identical domain frames share one selected solve/VJP unless the diagnostic
+    Identical domain frames share one selected solve and pullback unless the diagnostic
     option ``merge_identical=False`` is supplied. Public targets stay singleton.
     Multi-rank domain calls distribute whole groups and weak endpoints.
     Worker ``build_mf`` must accept ``mo_coeff_init``, ``mo_energy_init``,
@@ -734,12 +703,8 @@ def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=Non
                 raise TypeError("build_static must be callable")
         elif boys_grouping is None:
             _validate_static(static)
-        local_response = scf_response._root_owned_scf_response(comm, parallel_scf_jk)
-        with resource_profile.section('dlno.domain.scf'):
-            mf, scf_pullback = scf_response._initialize_scf(
-                mol, build_mf, combine_df=local_response, share_scf_data=True)
-        if local_response:
-            scf_pullback = scf_response._serial_scf_pullback(scf_pullback)
+        mf, scf_pullback = scf_response.initialize_scf(
+            mol, build_mf, comm, parallel_scf_jk)
         selector = build_static
         if boys_grouping is not None:
             empty = _empty_reference(mf, frozen, with_grad=True, scf_pullback=scf_pullback)
@@ -779,13 +744,7 @@ def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=Non
                 ) from exc
 
         def initialize_scf_worker():
-            nao = mol.nao
-            occupation = numpy.zeros(nao)
-            occupation[:mol.nelectron // 2] = 2.0
-            return initialize_worker({
-                "mo_coeff": numpy.eye(nao), "mo_energy": numpy.zeros(nao),
-                "mo_occ": occupation, "e_tot": numpy.asarray(0.0),
-            })
+            return initialize_worker(scf_response.worker_reference(mol))
 
         return _run_domain_mpi(initialize, initialize_worker, static, controls, comm,
                                with_grad=True, include_hf=include_hf,

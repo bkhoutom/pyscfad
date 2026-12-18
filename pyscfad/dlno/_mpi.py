@@ -263,6 +263,13 @@ def _reference_signature(mf):
             'auxmol': None if auxmol is None else _molecule_signature(auxmol)}
 
 
+def _shared_reference(state):
+    """Select numerical SCF and domain data for broadcast without pullbacks."""
+    canonical = {name: getattr(state['mf'], name)
+                 for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')}
+    return {'canonical': canonical, 'common': state['common']}
+
+
 def _install_correlation_config(state, config):
     """Install root's correlation fit without changing the SCF/JK reference."""
     state['mp2_aux_svd_tol'] = config.get('mp2_aux_svd_tol')
@@ -450,11 +457,8 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
 
         metadata = domain_mp2._root_call(comm, rank, root_metadata, 'shared domain selection')
         static, groups, pairs, controls, signature, correlation = comm.bcast(metadata, root=0)
-        shared_tree = domain_mp2._root_call(comm, rank, lambda: {
-            'canonical': {name: getattr(state['mf'], name)
-                          for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')},
-            'common': state['common'],
-        }, 'shared reference selection')
+        shared_tree = domain_mp2._root_call(
+            comm, rank, lambda: _shared_reference(state), 'shared reference selection')
         payload = _broadcast_array_tree(comm, shared_tree)
         del shared_tree
 
@@ -472,7 +476,6 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
                                        payload['common'], signature, static, with_grad=with_grad,
                                        **basis_kwargs(state.get('correlation_auxbasis')))
             state['energy'] = np.zeros((), dtype=common.s1e.dtype)
-            state['variance'] = 0.0
             # Root already owns live zero trees from domain_mp2._initialize.
             if rank != 0:
                 state['mf_bar'], state['common_bar'] = (
@@ -516,15 +519,7 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
                     prepared = domain_mp2._prepare(state, static, group, controls, with_grad)
                     row['prepare'] = time.perf_counter() - stage_start
                     row['input_shapes'] = {name: tuple(array.shape) for name, array in prepared[1].items()}
-                metadata = {
-                    'fragment_id': group_id, 'target_indices': group.target_indices,
-                    'fragment_indices': group.fragment_indices,
-                    'global_target_orbitals': tuple(int(static.frag_lolist[i][0])
-                                                    for i in group.fragment_indices),
-                    'budget': {'total_tolerance': None,
-                               'effective_tolerance': None,
-                               'original_target_count': len(static.fragments), 'group_count': len(groups)},
-                }
+                metadata = dict(fragment_id=group_id, target_indices=group.target_indices)
                 with _timed_section('dlno.domain.native', totals, 'native'):
                     stage_start = time.perf_counter()
                     result = domain_mp2.solve(prepared[1], metadata, controls, with_grad=with_grad)
@@ -535,11 +530,10 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
                         scf_response._add_bars(state, *apply_selected_pullback(prepared[2], prepared[0], result))
                     state['mf_bar'] = domain_mp2._finish_mp2_df(shared, state['mf_bar'])
                     state['energy'] = state['energy'] + result['energy']
-                    state['variance'] += float(result['energy_standard_error']) ** 2
                     jax.block_until_ready((state['energy'], state['mf_bar'], state['common_bar']))
                     row['input_pullback'] = time.perf_counter() - stage_start
             row['energy'] = float(result['energy'])
-            row['energy_standard_error'] = float(result['energy_standard_error'])
+            row['energy_standard_error'] = 0.
             row['elapsed'] = time.perf_counter() - group_start
             group_rows.append(row)
             del prepared, result
@@ -552,13 +546,12 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
     phases['strong'] = time.perf_counter() - phase_start
     phase_start = time.perf_counter()
 
-    reduced_scalars = tree_sum_to_root(comm, (state['energy'], numpy.float64(state['variance'])))
+    reduced_energy = tree_sum_to_root(comm, state['energy'])
     bars = tree_sum_to_root(comm, (state['mf_bar'], state['common_bar'])) if with_grad else None
 
     def install_reduced():
         if rank == 0:
-            state['energy'], variance = reduced_scalars
-            state['variance'] = float(variance)
+            state['energy'] = reduced_energy
             if with_grad:
                 state['mf_bar'], state['common_bar'] = bars
 
@@ -589,7 +582,7 @@ def _run_domain_jobs(initializer, worker_initializer, static, controls, comm, *,
                 'groups': sorted((row for diagnostic in rank_diagnostics for row in diagnostic['groups']),
                                  key=lambda row: row['global_position']),
                 'phase_elapsed': phases, 'elapsed': time.perf_counter() - start,
-                'conditional_energy_standard_error': math.sqrt(state['variance']),
+                'conditional_energy_standard_error': 0.,
                 'budget': {'total_tolerance': None,
                            'effective_tolerance': None},
             }
@@ -676,11 +669,8 @@ def _run_cc_jobs(initializer, worker_initializer, comm, *, with_grad,
 
     metadata = domain_mp2._root_call(comm, rank, root_metadata, 'CC owner work selection')
     static, baseline, matrix, groups, pairs, options, signature, correlation = comm.bcast(metadata, root=0)
-    shared = domain_mp2._root_call(comm, rank, lambda: {
-        'canonical': {name: getattr(state['mf'], name)
-                      for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')},
-        'common': state['common'],
-    }, 'CC shared reference selection')
+    shared = domain_mp2._root_call(
+        comm, rank, lambda: _shared_reference(state), 'CC shared reference selection')
     payload = _broadcast_array_tree(comm, shared)
 
     def setup():
@@ -698,7 +688,7 @@ def _run_cc_jobs(initializer, worker_initializer, comm, *, with_grad,
                                    with_grad=with_grad,
                                    **basis_kwargs(state.get('correlation_auxbasis')))
         state.update(energy=np.zeros((), dtype=state['common'].s1e.dtype),
-                     variance=0., baseline_energy=0., weak_energy=0.)
+                     baseline_energy=0., weak_energy=0.)
         # Preserve the live root trees already allocated by domain_mp2._initialize.
         if rank != 0:
             state['mf_bar'], state['common_bar'] = (
@@ -734,14 +724,13 @@ def _run_cc_jobs(initializer, worker_initializer, comm, *, with_grad,
         error = _error(exc, f'CC group {group_id}')
     _raise_if_any_rank_failed(comm, error)
     scalars = tree_sum_to_root(comm, (
-        state['energy'], state['variance'], state['baseline_energy'], state['weak_energy']))
+        state['energy'], state['baseline_energy'], state['weak_energy']))
     bars = tree_sum_to_root(comm, (state['mf_bar'], state['common_bar'])) if with_grad else None
     gathered = comm.gather(records, root=0)
 
     def finish():
-        state['energy'], variance, baseline_energy, weak_energy = scalars
-        state.update(variance=float(variance), baseline_energy=float(baseline_energy),
-                     weak_energy=float(weak_energy))
+        state['energy'], baseline_energy, weak_energy = scalars
+        state.update(baseline_energy=float(baseline_energy), weak_energy=float(weak_energy))
         if with_grad:
             state['mf_bar'], state['common_bar'] = bars
         records = [item for rows in gathered for item in rows]

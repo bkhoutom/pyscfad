@@ -122,3 +122,46 @@ def test_single_excitation_scalar_and_matrix_replay(kind):
         expected = np.full_like(value, -1 / 8 if name == 'B' else 0.)
         np.testing.assert_array_equal(scalar['cotangents'][name], expected)
         np.testing.assert_array_equal(bars[name], expected)
+
+
+@pytest.mark.parametrize('kind', ['D', 'W', 'V'])
+def test_density_replay_is_independent_of_error_estimates(kind):
+    """The deterministic pullback needs the density and replay, even without statistics."""
+    from pyscfad.dlno import _native_mp2, lis_densities
+
+    if kind != 'V' and not _native_mp2.available():
+        pytest.skip('requires deterministic MP2/D/W kernels')
+    inputs = dict(foo=-np.eye(1), fvv=np.eye(1), B=np.array([[[.5]]]))
+    metadata = dict(fragment_id=0, target_indices=(0,))
+    controls = {} if kind == 'V' else dict(laplace_roots=[0.], laplace_weights=[.25])
+    forward = lis_densities.solve_matrices(inputs, metadata, controls, matrix_kind=kind)
+    info = forward['diagnostics']
+    for name in ('occupied', 'virtual'):
+        np.testing.assert_array_equal(info.pop(name + '_standard_error'), np.zeros((1, 1)))
+        assert info.pop(name + '_frobenius_se') == 0.
+    if kind != 'V':
+        assert info.pop('energy_standard_error') == 0.
+    # For V the occupied Gram is B**4. D/W use E = -B**4/4.
+    bars = lis_densities.pullback_matrices(
+        inputs, forward, energy_bar=0. if kind == 'V' else 1.,
+        occupied_bar=np.eye(1) if kind == 'V' else np.zeros((1, 1)),
+        virtual_bar=np.zeros((1, 1)))
+    np.testing.assert_allclose(bars['B'], .5 if kind == 'V' else -.125)
+
+
+@pytest.mark.parametrize('key', ['laplace_roots', 'laplace_weights'])
+def test_mp2_rejects_complex_grid_before_scf(key):
+    from pyscfad.dlno._solver_inputs import normalize_mp2_controls
+
+    controls = dict(laplace_roots=[0.], laplace_weights=[.25])
+    controls[key] = np.array([1. + .1j])
+    with pytest.raises(ValueError, match=key):
+        normalize_mp2_controls(controls, defer_grid=True)
+
+
+def test_preflight_validates_a_supplied_selection_before_deferring_grid():
+    from pyscfad.dlno._solver_inputs import normalize_mp2_controls
+
+    saved = SimpleNamespace(mp2_grid=(np.array([-1.]), np.array([.25])))
+    with pytest.raises(ValueError, match='nonnegative'):
+        normalize_mp2_controls({}, static=saved, defer_grid=True)

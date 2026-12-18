@@ -64,7 +64,7 @@ def can_reuse_scf_df(mf, correlation_auxbasis):
 
     Explicit overrides require identical specifications and a matching built
     auxiliary molecule. Automatic SCF basis selection and unattested sources
-    stay on the separate direct path. This changes execution, not metadata.
+    stay on the separate direct path.
     """
     fitting = mf.with_df
     get_source = getattr(fitting, '_get_cderi_source', None)
@@ -122,6 +122,10 @@ def _symmetric_fock_block(fock, coeff):
     return 0.5 * (block + block.T)
 
 
+def _fock_blocks(fock, occupied, virtual):
+    return _symmetric_fock_block(fock, occupied), _symmetric_fock_block(fock, virtual)
+
+
 def project_ad_inputs(mf, fock, occupied_coeff, virtual_coeff, atoms, *, aux_atoms, group=None,
                       correlation_auxbasis=None):
     """Use one occupied/virtual frame for both Fock blocks and DF factors."""
@@ -133,9 +137,7 @@ def project_ad_inputs(mf, fock, occupied_coeff, virtual_coeff, atoms, *, aux_ato
         mf, coeff, nocc, atoms, integral_direct=True, aux_atmlst=aux_atoms,
         **basis_kwargs(correlation_auxbasis),
     )
-    foo, fvv = response('dlno.domain.input_pullback.local_fock_blocks',
-                        lambda f, o, v: (_symmetric_fock_block(f, o),
-                                         _symmetric_fock_block(f, v)),
+    foo, fvv = response('dlno.domain.input_pullback.local_fock_blocks', _fock_blocks,
                         fock, co, cv, group=group)
     return {
         "foo": foo,
@@ -146,19 +148,11 @@ def project_ad_inputs(mf, fock, occupied_coeff, virtual_coeff, atoms, *, aux_ato
 
 def prepare_inputs(mf, common, static, fragment_index, *, return_frame=False,
                    correlation_auxbasis=None):
-    """Prepare exactly three tensors in one fixed, labelled finite Boys frame.
+    """Project Fock blocks and fitted factors into the selected Boys frame.
 
-    ``common`` is rebuilt by the independent Boys ``rebuild_domain_data``.
-    The saved selection owns the target's local slot, retained virtual ranks
-    and concrete PAO anchors. That discrete metadata stays outside the
-    differentiable tensor packet. Local AO and
-    auxiliary supports remain finite through ``get_local_Lov``.
-
-    With ``return_frame=True``, return ``((inputs, (co, cv)), frame)``.
-    The coefficient pair is a differentiable output; the full frame is VJP
-    auxiliary data carrying the discrete supports and labels. A caller can
-    seed both outputs to join downstream frame response with DF/Fock response
-    in one preparation pullback.
+    With return_frame=True the coefficient pair is a differentiable output
+    so the DF and LIS responses share one pullback. The frame itself is
+    auxiliary data containing fixed ranks, PAO anchors and atom indices.
     """
     from .domain_orbitals import build_boys_ed_frame
     frame = build_boys_ed_frame(common, static, fragment_index)
@@ -174,17 +168,6 @@ def prepare_inputs(mf, common, static, fragment_index, *, return_frame=False,
     return inputs
 
 
-def prepare_boys_group_inputs(mf, common, static, group, *, return_frame=False,
-                              correlation_auxbasis=None):
-    """Prepare three tensors once in the group's saved representative frame.
-
-    The full occupied partner space is retained. Group membership and target
-    slots stay outside the differentiable tensor dictionary.
-    """
-    return prepare_inputs(mf, common, static, group.representative_index,
-                          return_frame=return_frame, **basis_kwargs(correlation_auxbasis))
-
-
 def project_host_inputs(mf, fock, co, cv, atoms, *, aux_atoms, with_grad,
                         correlation_auxbasis=None, group=None):
     """Return logical B[P,i,a] in native storage and an explicit input VJP."""
@@ -198,9 +181,8 @@ def project_host_inputs(mf, fock, co, cv, atoms, *, aux_atoms, with_grad,
         mol = lno_df.make_local_mol(current_mf.mol, atoms)
         auxmol = lno_df.make_local_auxmol(current_mf, aux_atoms, correlation_auxbasis)
         coeff = ad_np.concatenate((occupied, virtual), axis=1)
-        foo, fvv = response('dlno.domain.input_pullback.local_fock_blocks',
-            lambda f, o, v: (_symmetric_fock_block(f, o), _symmetric_fock_block(f, v)),
-            current_fock, occupied, virtual, group=group)
+        foo, fvv = response('dlno.domain.input_pullback.local_fock_blocks', _fock_blocks,
+                            current_fock, occupied, virtual, group=group)
         return mol, auxmol, coeff, foo, fvv
 
     if with_grad:
@@ -234,13 +216,7 @@ def project_host_inputs(mf, fock, co, cv, atoms, *, aux_atoms, with_grad,
 
 
 def apply_selected_pullback(pullback, inputs, result, *, energy_bar=1.0):
-    """Apply unit-seed bars to an already-created preparation VJP.
-
-    ``inputs`` is the differentiable output returned alongside ``pullback`` by
-    ``jax.vjp``. Cast host bars to those output dtypes before applying the
-    scalar seed; the existing pullback preserves its primal tree and dtypes.
-    This immediate path neither rebuilds preparation nor replays a packet.
-    """
+    """Scale the scalar MP2 cotangents and keep host DF factors in NumPy."""
     seed = ad_np.asarray(energy_bar)
     if seed.shape != ():
         raise ValueError("energy_bar must be a scalar")
@@ -555,7 +531,7 @@ def compress_ov(factors, tol=DEFAULT_MP2_NAF_TOL, *, with_grad=False, selection=
             chol = np.linalg.cholesky(projected.T @ projected)
             inverse = solve_triangular(chol.T, np.eye(rank), lower=False)
             frame = projected @ inverse
-            # P-contiguous storage is shared with the borrowed scalar solver.
+            # The scalar solver borrows this P-contiguous array.
             reduced = np.asfortranarray(frame.T @ matrix).reshape(rank, no, nv)
             if with_grad:
                 residual = (matrix, left, values, anchor, projected, chol, inverse, frame)

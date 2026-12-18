@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from pyscfad import lib
-from pyscfad.dlno.ccsd_t import make_solver, run_mrcc
+from pyscfad.dlno.ccsd_t import make_solver, run_triples
 from pyscfad.dlno.test._triples_reference import fixture, reference
 
 
@@ -25,9 +25,9 @@ def test_energy_and_all_nine_bars(selected, spectrum):
         return sum(w * reference(values, t) for t, w in zip(nodes, weights))
 
     expected, expected_bars = jax.value_and_grad(energy)(inputs)
-    (actual, diagnostics), bars = run_mrcc(
+    (actual, diagnostics), bars = run_triples(
         inputs, nodes, weights, with_grad=True, max_memory=2000.)
-    forward, _ = run_mrcc(inputs, nodes, weights, with_grad=False, max_memory=2000.)
+    forward, _ = run_triples(inputs, nodes, weights, with_grad=False, max_memory=2000.)
     np.testing.assert_allclose([actual, forward[0]], expected, rtol=3e-11, atol=3e-13)
     assert len(bars) == len(expected_bars) == 9
     for i, (got, want) in enumerate(zip(bars, expected_bars)):
@@ -66,11 +66,11 @@ def test_diagonal_degenerate_fock_off_diagonal_response():
     inputs[6] = np.diag([-.8, -.8, -.4])
     inputs[7] = np.diag([.3, .3, 1.1, 1.6])
     nodes, weights = np.array([.37]), np.array([1.])
-    (_, diagnostics), bars = run_mrcc(inputs, nodes, weights, with_grad=True, max_memory=2000.)
+    (_, diagnostics), bars = run_triples(inputs, nodes, weights, with_grad=True, max_memory=2000.)
     assert diagnostics['diagonal_occupied_points'] == diagnostics['diagonal_virtual_points'] == 1
 
     def energy(values):
-        return run_mrcc(values, nodes, weights, with_grad=False, max_memory=2000.)[0][0]
+        return run_triples(values, nodes, weights, with_grad=False, max_memory=2000.)[0][0]
 
     for k in (6, 7):
         direction = np.zeros_like(inputs[k])
@@ -104,7 +104,7 @@ def test_occupied_frame_rotation_preserves_energy_and_derivatives(node, with_gra
     transformed, transpose = jax.vjp(lambda values: rotate(values, q), old)
     assert float(jnp.max(jnp.abs(transformed[8]-jnp.eye(3)[:, :2]))) < 2e-15
     expected, expected_bars = jax.value_and_grad(reference)(old, node)
-    (energy, diagnostics), bars = run_mrcc(
+    (energy, diagnostics), bars = run_triples(
         transformed, np.array([node]), np.array([1.]), with_grad=with_grad, max_memory=2000.)
     assert diagnostics['selected_occupied_frame']
     np.testing.assert_allclose(energy, expected, rtol=3e-11, atol=3e-13)
@@ -123,11 +123,11 @@ def test_semicanonical_occupied_dense_projection_full_response(degenerate):
     old = tuple(map(jnp.asarray, fixture(selected=2, degenerate=degenerate)))
     q = jnp.asarray(np.linalg.eigh(old[6])[1])
     transformed, transpose = jax.vjp(lambda values: rotate(values, q), old)
-    engine = native.StableTriplesDressing(tuple(map(np.asarray, transformed)), full_external=True)
+    engine = native.SymmetricDressing(tuple(map(np.asarray, transformed)))
     assert engine.occupied_diagonal_at(.37)
     assert not engine.selected_occupied_frame
     expected, expected_bars = jax.value_and_grad(reference)(old, .37)
-    (energy, _), bars = run_mrcc(
+    (energy, _), bars = run_triples(
         transformed, np.array([.37]), np.array([1.]), with_grad=True, max_memory=2000.)
     actual, = transpose(tuple(map(jnp.asarray, bars)))
     np.testing.assert_allclose(energy, expected, rtol=3e-11, atol=3e-13)

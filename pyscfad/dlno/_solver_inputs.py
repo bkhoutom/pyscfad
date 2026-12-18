@@ -10,7 +10,7 @@ import os
 
 import numpy as np
 
-from ._mp2_triples_quadrature import default_laplace_grid, resolve_mp2_grid
+from ._mp2_triples_quadrature import resolve_mp2_grid
 
 
 DEFAULT_TRIPLES_WORKSPACE_GIB = 16.0
@@ -125,7 +125,8 @@ def _stream_seed(global_seed, fragment_id, stream=0):
         if (not isinstance(value, (int, np.integer))
                 or isinstance(value, (bool, np.bool_)) or value < 0):
             raise ValueError(f"{name} must be a nonnegative integer")
-    # Keep fragment metadata independent of MPI rank and execution order.
+    # Keep historical replay metadata independent of MPI rank and execution order.
+    # No sampling or numerical choice depends on this identifier.
     state = np.random.SeedSequence([int(global_seed), int(fragment_id), int(stream)])
     return int(state.generate_state(1, dtype=np.uint64)[0])
 
@@ -178,7 +179,7 @@ def matrix_request_fingerprint(inputs, metadata, controls, aux_offsets, *, matri
 
 
 def validate_full_inputs(inputs):
-    """Check real tensors without any legacy packet metadata."""
+    """Validate real symmetric Fock blocks and the fitted factors B[P,i,a]."""
     _check_mapping(inputs, "inputs")
     if set(inputs) != set(ARRAY_NAMES):
         raise ValueError("inputs must contain exactly " + ", ".join(ARRAY_NAMES))
@@ -213,12 +214,7 @@ def validate_full_result(result, inputs, *, with_grad=True):
     if not with_grad and (cotangents is None or
                           isinstance(cotangents, dict) and not cotangents):
         return
-    _check_mapping(cotangents, "cotangents")
-    if set(cotangents) != set(ARRAY_NAMES):
-        raise ValueError("cotangents must contain exactly " + ", ".join(ARRAY_NAMES))
-    for name in ARRAY_NAMES:
-        _check_array(cotangents[name], name + " cotangent", inputs[name].shape,
-                     symmetric=name in ("foo", "fvv"))
+    validate_input_cotangents(cotangents, inputs)
 
 
 def validate_input_cotangents(cotangents, inputs):
@@ -232,7 +228,10 @@ def validate_input_cotangents(cotangents, inputs):
 
 
 def validate_matrix_result(result, inputs, *, matrix_kind=None):
-    """Validate matrix primals without requiring scalar unit-energy bars."""
+    """Validate the density blocks, energy (D/W) and replay identity.
+
+    Compatibility error estimates are excluded from deterministic replay.
+    """
     _check_mapping(result, "matrix result")
     matrix_only = result.get('matrix_kind') == 'V'
     for field in ("occupied", "virtual", "diagnostics", "replay"):
@@ -256,19 +255,6 @@ def validate_matrix_result(result, inputs, *, matrix_kind=None):
     if (result.get("matrix_kind", reported_kind) != reported_kind
             or (matrix_kind is not None and matrix_kind != reported_kind)):
         raise ValueError("matrix result kind differs from the request")
-    errors = ('occupied_frobenius_se', 'virtual_frobenius_se')
-    if not matrix_only:
-        errors += ('energy_standard_error',)
-    for name in errors:
-        value = np.asarray(diagnostics.get(name))
-        if (value.shape != () or value.dtype.kind not in "fi"
-                or not np.isfinite(value) or value < 0):
-            raise ValueError(f"matrix {name} must be finite and nonnegative")
-    for name, source in (("occupied", "foo"), ("virtual", "fvv")):
-        error = diagnostics.get(name+"_standard_error")
-        _check_array(error, name+" standard error", inputs[source].shape)
-        if np.any(error < 0):
-            raise ValueError(f"{name} standard error must be nonnegative")
 
 
 _MATRIX_COMMON = frozenset((
@@ -278,6 +264,9 @@ _MATRIX_COMMON = frozenset((
 
 _SCALAR_KEYS = _MATRIX_COMMON | {'canonical_fock', 'virtual_block_size'}
 _TRIPLES_KEYS = frozenset(('mode', 'partition', 'workspace_gib'))
+# The symmetric half-Laplace partition is encoded in existing input files
+# and the scientific identity of serial checkpoints under this spelling.
+_TRIPLES_PARTITION = 'mrcc'
 
 
 def _check_controls(settings, allowed, name):
@@ -298,46 +287,30 @@ def normalize_mp2_controls(controls, *, static=None, defer_grid=False):
     if not isinstance(controls, dict):
         raise TypeError("controls must be a dictionary")
     controls = controls.copy()
-    missing_grid = not {'laplace_roots', 'laplace_weights'} & controls.keys()
-    if missing_grid:
-        if static is None:
-            controls['laplace_roots'], controls['laplace_weights'] = default_laplace_grid()
-        else:
-            grid = getattr(static, 'mp2_grid', None)
-            if grid is None:
-                raise ValueError('domain selections have no saved MP2 grid; rebuild selections')
-            controls.update(resolve_mp2_grid(grid))
-    _validate_controls(controls)
-    if controls.get("canonical_fock", False):
-        raise ValueError("DLNO uses full local Fock blocks and requires canonical_fock=False")
-    if defer_grid and missing_grid:
-        # Preflight settings before SCF, but resolve the actual grid only
-        # after the saved selection or selection callback is available.
-        controls.pop('laplace_roots')
-        controls.pop('laplace_weights')
-    return controls
-
-
-def _validate_controls(controls):
-    if not isinstance(controls, dict):
-        raise TypeError("controls must be a dictionary")
     validate_scalar_controls(controls)
-    if "canonical_fock" in controls and not isinstance(controls["canonical_fock"], bool):
-        raise TypeError("canonical_fock must be a bool")
-    for name in ("laplace_roots", "laplace_weights"):
-        if name not in controls:
-            raise ValueError(f"controls must supply {name}")
-        values = np.asarray(controls[name], dtype=np.float64)
-        if values.ndim != 1 or not values.size or not np.isfinite(values).all():
-            raise ValueError(f"{name} must be a nonempty finite vector")
-    roots = np.asarray(controls["laplace_roots"])
-    weights = np.asarray(controls["laplace_weights"])
-    if roots.shape != weights.shape or np.any(roots < 0):
-        raise ValueError("Laplace roots/weights must match and roots must be nonnegative")
-    block = controls.get("virtual_block_size", 16)
-    if (not isinstance(block, (int, np.integer))
-            or isinstance(block, (bool, np.bool_)) or block <= 0):
-        raise ValueError("virtual_block_size must be a positive integer")
+    if not isinstance(controls.get('canonical_fock', False), bool):
+        raise TypeError('canonical_fock must be a bool')
+    if controls.get('canonical_fock', False):
+        raise ValueError('DLNO uses full local Fock blocks and requires canonical_fock=False')
+    _integer_control('virtual_block_size', controls.get('virtual_block_size', 16))
+
+    # A missing grid stays unresolved until the selection callback supplies
+    # the active spectrum. Explicit roots and weights must always form a pair.
+    explicit = 'laplace_roots' in controls or 'laplace_weights' in controls
+    if explicit:
+        grid = (controls.get('laplace_roots'), controls.get('laplace_weights'))
+    elif static is not None:
+        grid = getattr(static, 'mp2_grid', None)
+        if grid is None:
+            raise ValueError('domain selections have no saved MP2 grid; rebuild selections')
+    elif defer_grid:
+        return controls
+    else:
+        grid = None
+    resolved = resolve_mp2_grid(grid)
+    if explicit or not defer_grid:
+        controls.update(resolved)
+    return controls
 
 
 def _integer_control(name, value, minimum=1):
@@ -348,16 +321,15 @@ def _integer_control(name, value, minimum=1):
     return int(value)
 
 
-def _finite_control(name, value, *, positive=True):
+def _finite_control(name, value):
     try:
         if isinstance(value, (bool, np.bool_)):
             raise ValueError
         value = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f'{name} must be finite and positive') from exc
-    if not np.isfinite(value) or (value <= 0 if positive else value < 0):
-        adjective = 'positive' if positive else 'nonnegative'
-        raise ValueError(f'{name} must be finite and {adjective}')
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError(f'{name} must be finite and positive')
     return value
 
 
@@ -368,14 +340,14 @@ def normalize_triples_controls(controls, *, ccsd_t):
             raise ValueError('triples_controls requires ccsd_t=True')
         return None
     if controls is None:
-        return {'mode': 'deterministic', 'partition': 'mrcc'}
+        controls = {}
     if not isinstance(controls, dict):
         raise TypeError('triples_controls must be a dictionary')
     settings = controls.copy()
     _check_controls(settings, _TRIPLES_KEYS, 'triples')
     settings.setdefault('mode', 'deterministic')
-    if settings.setdefault('partition', 'mrcc') != 'mrcc':
-        raise ValueError('deterministic triples require partition=mrcc')
+    if settings.setdefault('partition', _TRIPLES_PARTITION) != _TRIPLES_PARTITION:
+        raise ValueError(f'deterministic triples require partition={_TRIPLES_PARTITION}')
     if 'workspace_gib' in settings:
         settings['workspace_gib'] = _finite_control('workspace_gib', settings['workspace_gib'])
     return settings
@@ -393,9 +365,10 @@ def normalize_matrix_controls(controls, matrix_kind='W'):
         if {'laplace_roots', 'laplace_weights'} & settings.keys():
             raise ValueError('V matrices do not use a Laplace grid')
     else:
-        settings.update(resolve_mp2_grid(
-            None if not {'laplace_roots', 'laplace_weights'} & settings.keys() else
-            (settings.get('laplace_roots'), settings.get('laplace_weights'))))
+        grid = None
+        if 'laplace_roots' in settings or 'laplace_weights' in settings:
+            grid = (settings.get('laplace_roots'), settings.get('laplace_weights'))
+        settings.update(resolve_mp2_grid(grid))
     for name, default in (('global_seed', 0), ('threads', 1),
                           ('auxiliary_group_size', 32)):
         settings[name] = _integer_control(name, settings.get(name, default),
@@ -415,8 +388,8 @@ def estimate_matrix_memory(naux, nocc, nvir, ntarget, controls, *, matrix_kind='
                            with_grad=True, auxiliary_group_count=None):
     """Conservative bytes newly needed by one staged matrix call and reverse.
 
-    Counts include host/native layout copies, native factors, matrix output/SE
-    arrays, per-worker accumulators and worst-case compact-domain caches. They
+    Counts include host and native layout copies, factors, density
+    outputs, compatibility diagnostics and worker scratch arrays. They
     exclude existing inputs, SCF/preparation tapes, allocator/BLAS overhead and
     the rest of the process. Add current process residency when enforcing a
     process budget. No allocation proportional to all targets is assumed for

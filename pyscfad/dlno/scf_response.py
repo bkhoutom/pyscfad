@@ -7,9 +7,9 @@ single SCF pullback. Shared DF and SGX producers own their response scopes.
 """
 from contextlib import ExitStack, contextmanager, nullcontext
 import gc
-import math
 
 import jax
+import numpy
 from pyscf import lib
 
 from pyscfad import config_update, numpy as np
@@ -26,9 +26,8 @@ def _coordinate_only(mol):
 
 
 def fix_restart_mo_phases(mf):
-    """Fix canonical phases inside SCF response, copied from native MP2.
+    """Choose reproducible canonical orbital phases for SCF restart.
 
-    This small numerical helper intentionally has no native DLNO dependency.
     Near-tied maximal AO coefficients use the first row, preserving the
     existing restart gauge even under small converged-SCF roundoff.
     """
@@ -68,11 +67,7 @@ def zero_mf_cotangent(mf, dtype):
 
 
 def zero_term_cotangents(mf, common):
-    """Construct live zero MF/common trees for one separately released term.
-
-    Copied from native MP2's zero-tree helper; this retains molecule and DF
-    leaf conventions instead of manufacturing detached numerical records.
-    """
+    """Build zero cotangents with the molecule and DF tree of the primal."""
     _, pullback = jax.vjp(
         lambda current_mf, current_common: np.zeros((), dtype=current_common.s1e.dtype),
         mf, common,
@@ -93,15 +88,20 @@ class _JointSCFPullback:
         return self.pullback((mf_bar, data_bar))
 
 
-def _initialize_scf(mol, build_mf, *, fix_phases=True, combine_df=False,
-                    share_scf_data=False):
-    """Build one implicit SCF VJP, optionally exposing its final live S/F.
+def initialize_scf(mol, build_mf, comm, parallel_scf_jk, *, sync_profile=False):
+    """Build the SCF tape shared by domain MP2 and the CC fragment corrections."""
+    local = comm is None or comm.Get_size() <= 1 or not parallel_scf_jk
+    with resource_profile.section('dlno.domain.scf'):
+        mf, pullback = _build_scf_response(mol, build_mf, combine_df=local)
+        if sync_profile and resource_profile.enabled():
+            jax.block_until_ready(mf)
+    if local:
+        pullback = _serial_scf_pullback(pullback)
+    return mf, pullback
 
-    Domain drivers request joint outputs so the common-frame cotangents can
-    join the original SCF tape. Builders that adopt a prebuilt reference or
-    use a different kernel retain the ordinary separate S/F response path.
-    """
-    _coordinate_only(mol)
+
+def _build_scf_response(mol, build_mf, *, combine_df):
+    """Include the converged overlap and Fock matrices when the builder exposes them."""
     if not callable(build_mf):
         raise TypeError("build_mf must be callable")
     from pyscfad.df._ooc_cotangent import capture_producers
@@ -110,15 +110,11 @@ def _initialize_scf(mol, build_mf, *, fix_phases=True, combine_df=False,
           sgx_shared.capture_producers(enabled=combine_df),
           config_update("pyscfad_scf_implicit_diff", True),
           config_update("pyscfad_scf_first_order_custom", False)):
-        build = (lambda mol_: fix_restart_mo_phases(build_mf(mol_))) if fix_phases else build_mf
-        if not share_scf_data:
-            mf, pullback = jax.vjp(build, mol)
-            return mf, _sgx_scf_pullback(mf, pullback)
         from pyscfad.scf._response_data import capture
 
         def build_with_data(current):
             with capture() as records:
-                mf = build(current)
+                mf = fix_restart_mo_phases(build_mf(current))
                 saved = records.get(id(mf))
                 data = saved[1] if saved is not None and saved[0] is mf else None
             return mf, data
@@ -140,10 +136,13 @@ def _sgx_scf_pullback(mf, pullback):
     return apply
 
 
-def _root_owned_scf_response(comm, parallel_scf_jk):
-    """Whether the complete shared reverse runs without a distributed J/K service."""
-    return (comm is None or comm.Get_size() <= 1
-            or not parallel_scf_jk)
+def worker_reference(mol):
+    """Placeholder canonical data for setting up DF workers before root SCF."""
+    nao = mol.nao
+    occupation = numpy.zeros(nao)
+    occupation[:mol.nelectron // 2] = 2.0
+    return dict(mo_coeff=numpy.eye(nao), mo_energy=numpy.zeros(nao),
+                mo_occ=occupation, e_tot=numpy.asarray(0.0))
 
 
 def _serial_scf_pullback(pullback):
@@ -175,14 +174,10 @@ def _add_bars(state, mf_bar, common_bar):
                                               state["common_bar"], common_bar)
 
 
-def _finish(state, *, with_grad, include_hf,
-            uncertainty_label=None):
+def _finish(state, *, with_grad, include_hf):
+    """Release the domain response before applying the shared SCF pullback."""
     energy = state["energy"]
-    if uncertainty_label:
-        lib.logger.info(state["mf"], "DLNO correlation energy %.12g; %s %.6g",
-                        float(energy), uncertainty_label, math.sqrt(state["variance"]))
-    else:
-        lib.logger.info(state["mf"], "DLNO correlation energy %.12g", float(energy))
+    lib.logger.info(state["mf"], "DLNO correlation energy %.12g", float(energy))
     if not with_grad:
         jax.block_until_ready(energy)
         return energy

@@ -83,7 +83,7 @@ class FragmentLIS:
     All ``*_coeff`` arrays have global AO rows, with zeros outside the ED.
     ``mo_coeff`` contains LIS occupied then virtual columns; ``frozen`` is
     empty. The solver receives the explicit occupied LIS count. Projectors
-    and D/W blocks use the separately orthonormal ED coordinates. The virtual
+    and density blocks use the separately orthonormal ED coordinates. The virtual
     projector records LNO selection before occupied-LIS removal; final virtual
     coefficients additionally include that removal and normalization.
     The target field contains the normalized domain projection of the
@@ -106,10 +106,15 @@ class FragmentLIS:
     n_lno_vir: int
     original_occupied_coeff: object = None
 
+    @property
+    def fragment_boys_coeff(self):
+        """Normalized ED projection of the physical Boys target block."""
+        return self.fragment_iao_coeff
+
 
 def _physical_target_block(common, static, fragment_index):
     members = _cc_groups(static)[fragment_index]
-    return np.concatenate(tuple(common.fragment_occupied_data[member].iao_coeff
+    return np.concatenate(tuple(common.fragment_occupied_data[member].boys_coeff
                                 for member in members), axis=1)
 
 
@@ -400,13 +405,10 @@ def build_fragment_lis_selection(
     frame=None, frame_fragment_index=None, thresh_occ=1e-4, thresh_vir=1e-5,
     internal_rank_threshold=LIS_INTERNAL_RANK_THRESHOLD,
 ):
-    """Save target rank and LNO eigenvector labels from one supplied W pair.
+    """Select LNOs from supplied occupied and virtual blocks outside AD.
 
-    This concrete reference step runs outside AD. A zero threshold selects
-    the full corresponding ED parent manifold; otherwise the strict
-    absolute eigenvalue cutoff applies, including signed W eigenvalues.
-    W examples should always set its occupied and virtual cutoffs explicitly.
-    No density or native matrix provider is invoked by this function.
+    A zero threshold retains the full ED parent space. Otherwise, retain
+    eigenvalues whose absolute value exceeds the corresponding cutoff.
     """
     _validate_thresholds(thresh_occ, thresh_vir, internal_rank_threshold)
     index = _fragment_index(mp2_static, fragment_index)
@@ -435,10 +437,10 @@ def build_fragment_lis_selection(
 
 def build_fragment_lis(mf, common, static, fragment_index, *, matrices,
                        frame=None, frame_fragment_index=None, frame_selector=None):
-    """Replay fixed LIS labels with current W blocks and the matching ED frame.
+    """Replay fixed LIS labels with the supplied blocks and matching ED frame.
 
     The output contains only the domain LIS and its normalized target block.
-    W blocks, ED orbitals, target overlaps and retained orbitals respond to AD.
+    AD propagates through both blocks, the ED orbitals and target overlaps.
     A concrete ``frame_selector`` can choose frozen anchors during this same
     construction, before returning the transported orbitals to the solver.
     """

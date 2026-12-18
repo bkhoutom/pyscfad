@@ -129,7 +129,7 @@ def _polar_rotation_jvp(primals, tangents):
 
 def _rebuild_boys_targets(mf, occupied, static, *, _stationary=False,
                           _require_stationary=False, fock=None):
-    """Replay a saved Boys branch with the existing implicit-response wrapper.
+    """Rebuild the saved Boys solution and its implicit response.
 
     Differentiate the reference alignment, including the moving AO overlap.
     This removes arbitrary rotations of the canonical occupied input before

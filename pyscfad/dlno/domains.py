@@ -148,7 +148,7 @@ def build_domain_selections(
             groups=groups, reference_coeff=targets.copy(),
             reference_coords=_host_array(mol.atom_coords()).copy(),
             lo_kwargs=options, pao_norm=thresholds.pao_norm)
-        targets, pao_coeff = map(_host_array, (common.iao_coeff, common.pao_coeff))
+        targets, pao_coeff = map(_host_array, (common.boys_coeff, common.pao_coeff))
         products = jax.tree_util.tree_map(_host_array, products)
         pao_products = products.pao
         overlap_targets = numpy.empty_like(targets)
@@ -457,19 +457,16 @@ def get_bp_domain(mol, mos, s1e=None, bp_thr=0.999,
 
     mos = numpy.asarray(mos)
     if mos.ndim == 1:
-        mos = mos.reshape(-1,1)
+        mos = mos.reshape(-1, 1)
     assert mos.ndim == 2
     nao, nmo = mos.shape
-    # TODO project MOs onto smaller basis
     assert nao == mol.nao
 
-    aoslices = mol.aoslice_by_atom()[:,2:]
+    aoslices = mol.aoslice_by_atom()[:, 2:]
     bp_atmlst = []
 
     s1e = numpy.asarray(s1e)
-    # Gross orbital populations for all orbitals at once. This matches the
-    # per-orbital expression sum_v C_ui S_uv C_vi used below, but avoids
-    # rebuilding an AO x AO outer product for every orbital.
+    # Gross AO populations C_ui (S C)_ui for all orbitals at once.
     overlap_mos = s1e @ mos
     gop = mos * overlap_mos
     q_by_atom = numpy.abs(numpy.asarray([
@@ -505,29 +502,13 @@ def get_bp_domain(mol, mos, s1e=None, bp_thr=0.999,
     return tuple(numpy.asarray(atoms, dtype=numpy.int32) for atoms in bp_atmlst)
 
 
-def _compute_av_numpy(mol, mo, s1e=None, atmlst=None):
-    """NumPy BP value for non-differentiable domain topology selection."""
-    if s1e is None:
-        s1e = mol.intor_symmetric('int1e_ovlp')
-    if atmlst is None:
-        atmlst = numpy.arange(mol.natm)
-
-    mo = numpy.asarray(mo)
-    ao_idx = tools.ao_index_by_atom(mol, atmlst)
-    s1e = numpy.asarray(s1e)
-    v = s1e[ao_idx] @ mo
-    a = numpy.linalg.solve(s1e[numpy.ix_(ao_idx, ao_idx)], v)
-    return numpy.sum(a * v, axis=0)
-
-
 def get_primary_domain(mol, lmo_bp_domain, pao_bp_domain, ao2pao_map=None):
-    """Extend LMO BP domain by PAO BP domains.
-    """
+    """Extend each occupied BP domain by the BP domains of its PAOs."""
     if ao2pao_map is None:
         ao2pao_map = numpy.arange(mol.nao)
 
     nocc = len(lmo_bp_domain)
-    aoslices = mol.aoslice_by_atom()[:,2:]
+    aoslices = mol.aoslice_by_atom()[:, 2:]
     pd_atmlst = []
 
     for i in range(nocc):
@@ -599,7 +580,8 @@ def _exact_boys_pair_scores(mf, common, static, *, correlation_auxbasis=None):
         lov = get_local_Lov(mf, eris.mo_coeff, nocc, numpy.arange(mf.mol.natm),
                             integral_direct=True, correlation_auxbasis=correlation_auxbasis)
     lov = numpy.asarray(lov).reshape(-1, nocc, nvir)
-    rotation = numpy.asarray(common.occupied_coeff).T @ numpy.asarray(common.s1e) @ numpy.asarray(common.iao_coeff)
+    rotation = (numpy.asarray(common.occupied_coeff).T @ numpy.asarray(common.s1e)
+                @ numpy.asarray(common.boys_coeff))
     rotation = rotation[:, [int(labels[0]) for labels in static.frag_lolist]]
     energies = numpy.asarray(eris.mo_energy)
     gaps = energies[:nocc, None] - energies[None, nocc:]
@@ -1021,7 +1003,7 @@ def remember(mf, static, common, *, verify_stationary=False):
         owners = weakref.ref(mf, _discard), weakref.ref(static, _discard)
     except (TypeError, ValueError, OSError, RestartSerializationError):
         return
-    if verify_stationary and common.iao_coeff.shape[1] > 1:
+    if verify_stationary and common.boys_coeff.shape[1] > 1:
         # Supplied targets can pass a loose stationarity tolerance yet still
         # move on legacy replay. Certify the actual replay frame with existing
         # S/F; supplied targets still pay for only their one required refinement.
@@ -1032,7 +1014,7 @@ def remember(mf, static, common, *, verify_stationary=False):
         except (RuntimeError, ValueError):
             # Optional reuse must not move a replay-only error into selection.
             return
-        if not numpy.allclose(refined, common.iao_coeff, atol=1e-12, rtol=0.):
+        if not numpy.allclose(refined, common.boys_coeff, atol=1e-12, rtol=0.):
             return
     from .weak_pairs import weak_pair_indices, weak_pair_weight
     pairs = tuple(weak_pair_indices(static))

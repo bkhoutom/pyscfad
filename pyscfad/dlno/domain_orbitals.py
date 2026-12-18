@@ -16,7 +16,6 @@ import scipy.linalg as scipy_linalg
 from pyscfad import numpy as np, scipy
 from pyscfad.lib._threading import blas_threads
 from pyscfad.lno import tools
-from pyscfad.lno.lno_base import SEMICANONICAL_DEG_THRESH
 
 from .timings import response
 from ._selection import (
@@ -28,13 +27,17 @@ from .localization import _rebuild_boys_targets
 
 
 class TargetOccupiedData(NamedTuple):
-    """Current singleton Boys coefficients; labels are held in selections."""
+    """One localized occupied target with a stable JAX field path."""
 
     iao_coeff: object
 
+    @property
+    def boys_coeff(self):
+        return self.iao_coeff
+
 
 class DomainData(NamedTuple):
-    """Common differentiable Boys/PAO arrays, without occupied weights."""
+    """Shared orbital data with the original field names for checkpoint replay."""
 
     s1e: object
     fock: object
@@ -45,6 +48,11 @@ class DomainData(NamedTuple):
     iao_coeff: object
     pao_coeff: object
     fragment_occupied_data: tuple[TargetOccupiedData, ...]
+
+    @property
+    def boys_coeff(self):
+        """Active occupied Boys orbitals in AO coordinates."""
+        return self.iao_coeff
 
 
 class BoysEDFrame(NamedTuple):
@@ -191,19 +199,6 @@ def _pao_columns_on_atoms(mol, atoms, ao2pao_map):
         mapped = numpy.asarray(ao2pao_map[p0:p1], dtype=numpy.int32)
         columns.extend(mapped[mapped >= 0].tolist())
     return numpy.asarray(columns, dtype=numpy.int32)
-
-
-def _compute_completeness_numpy(candidate, overlap, ao_indices):
-    candidate = numpy.asarray(candidate)
-    if candidate.shape[1] == 0:
-        return numpy.zeros((0,), dtype=float)
-    overlap = numpy.asarray(overlap)
-    ao_indices = numpy.asarray(ao_indices, dtype=numpy.int32)
-    values = overlap[ao_indices] @ candidate
-    recovered = numpy.linalg.solve(
-        overlap[numpy.ix_(ao_indices, ao_indices)], values
-    )
-    return numpy.real(numpy.sum(recovered.conj() * values, axis=0))
 
 
 def _reference_pao_products(pao_coeff, overlap):
@@ -356,20 +351,6 @@ def _fixed_metric_orthonormalize(coeff, overlap, keep):
     )
 
 
-def _fixed_semicanonicalize(coeff, fock):
-    coeff = np.asarray(coeff)
-    if coeff.shape[1] == 0:
-        return np.zeros((0,), dtype=np.real(coeff).dtype), coeff
-    projected = coeff.T.conj() @ fock @ coeff
-    projected = 0.5 * (projected + projected.T.conj())
-    if coeff.shape[1] == 1:
-        return np.real(projected).reshape(-1), coeff
-    energy, rotation = scipy.linalg.eigh(
-        projected, deg_thresh=SEMICANONICAL_DEG_THRESH
-    )
-    return np.real(energy), coeff @ rotation
-
-
 def _validate_boys_metric_rank(coeff, overlap, keep, threshold, label, *, metric=None):
     """Reject a changed domain rank at the eager fixed-selection boundary."""
     if metric is None:
@@ -446,96 +427,6 @@ def prepare_primary(common, products_preparation, mol, ao2pao, thresholds,
         preparation = screen, _SharedPAOPullback(
             target_pullback, preprojection_pullback, products_pullback, index)
     return ao, norm_keep, span_keep, selection, preparation
-
-
-def _pao_products(pao_coeff, overlap):
-    """Full-AO products shared by all fixed PAO selections in one invocation."""
-    overlap_pao = overlap @ pao_coeff
-    return pao_coeff.T.conj() @ overlap_pao, overlap_pao
-
-
-def _rebuild_selected_pao_preprojection(
-    common, pao_products=None, *, selection, representation_ao_indices,
-):
-    """Rebuild a selected PAO span using only local blocks of shared products."""
-    s1e = common.s1e
-    columns = selection.parent_columns
-    if pao_products is None:
-        # A standalone endpoint has no other consumers: restrict its global
-        # products to the selected parents instead of all system PAOs.
-        gram, overlap_pao = _pao_products(common.pao_coeff[:, columns], s1e)
-        product_columns = numpy.arange(len(columns))
-    else:
-        parent_gram, overlap_pao = pao_products
-        gram = parent_gram[numpy.ix_(columns, columns)]
-        product_columns = columns
-    gram = 0.5 * (gram + gram.T.conj())
-    gram_e, gram_v = scipy.linalg.eigh(
-        gram, deg_thresh=max(_PAO_ORTH_THRESHOLD, 1e-9)
-    )
-    canonical_keep = selection.canonical_keep
-    del gram_e
-    # Normalize in parent coordinates. Materializing P_J A would create a
-    # full-AO orbital frame and repeat S times that frame for every group.
-    transform = _cholesky_metric_orthonormalize(gram_v[:, canonical_keep], gram)
-
-    support_ao = selection.support_ao_indices
-    tmp = overlap_pao[numpy.ix_(support_ao, product_columns)] @ transform
-    support_metric = s1e[numpy.ix_(support_ao, support_ao)]
-    projected = np.linalg.solve(support_metric, tmp)
-    projected_overlap = tmp.T.conj() @ projected
-    projected_overlap = 0.5 * (
-        projected_overlap + projected_overlap.T.conj()
-    )
-    _, overlap_v = scipy.linalg.eigh(
-        projected_overlap, deg_thresh=max(_PAO_ORTH_THRESHOLD, 1e-9)
-    )
-    rotation = overlap_v[:, selection.overlap_keep][:, selection.completeness_keep]
-
-    representation_ao = numpy.asarray(
-        representation_ao_indices, dtype=numpy.int32
-    )
-    if _all_columns(representation_ao, s1e.shape[0]):
-        # The full-basis projection is identity, with no cancelling solve.
-        return common.pao_coeff[:, columns] @ (transform @ rotation)
-    if numpy.array_equal(support_ao, representation_ao):
-        # Reuse the live solve, preserving its overlap/PAO response.
-        return projected @ rotation
-    rhs = (overlap_pao[numpy.ix_(representation_ao, product_columns)] @ transform) @ rotation
-    return np.linalg.solve(s1e[numpy.ix_(representation_ao, representation_ao)], rhs)
-
-
-def _rebuild_selected_pao_space(
-    common,
-    selection,
-    representation_ao_indices,
-    occupied_for_projection,
-    *,
-    boys_metric_threshold=None,
-    preprojection=None,
-):
-    """Replay continuous PAO transformations with all labels held fixed.
-
-    A supplied preprojection must be the live differentiable output for
-    these PAO labels and AO supports. Only the occupied projection and final
-    metric normalization depend on the individual target.
-    """
-    candidate = (_rebuild_selected_pao_preprojection(
-        common, selection=selection, representation_ao_indices=representation_ao_indices)
-        if preprojection is None else preprojection)
-    representation_ao = numpy.asarray(representation_ao_indices, dtype=numpy.int32)
-    s22 = common.s1e[numpy.ix_(representation_ao, representation_ao)]
-    candidate = _orthogonalize(
-        occupied_for_projection, candidate, s22
-    )
-    if boys_metric_threshold is not None:
-        _validate_boys_metric_rank(
-            candidate, s22, selection.metric_keep,
-            boys_metric_threshold, "virtual ED",
-        )
-    return _fixed_metric_orthonormalize(
-        candidate, s22, selection.metric_keep
-    )
 
 
 def _fragment_support(static, fragment_index):
@@ -732,7 +623,7 @@ def select_boys_ed_frame(common, static, index):
     partners = fragment.strong_fragments
     overlap = common.s1e[numpy.ix_(ao, ao)]
     targets = np.concatenate([
-        common.fragment_occupied_data[int(p)].iao_coeff for p in partners], axis=1)
+        common.fragment_occupied_data[int(p)].boys_coeff for p in partners], axis=1)
     if static.ao_atom_slices is None:
         raise ValueError('pending ED selection requires atom AO slices; rebuild domain plans')
     parent_ao = numpy.concatenate([numpy.arange(*static.ao_atom_slices[int(atom)])
@@ -812,7 +703,7 @@ def build_boys_ed_frame(common, static, fragment_index, *, virtual_anchor_column
     if not numpy.array_equal(fragment.strong_occ_metric_keep, numpy.arange(nocc)):
         raise RuntimeError(f"Boys domain {fragment_index} loses occupied target/partner labels; rebuild domains with tighter support")
     overlap22 = common.s1e[numpy.ix_(ao, ao)]
-    candidate = np.concatenate([common.fragment_occupied_data[int(partner)].iao_coeff for partner in partners], axis=1)
+    candidate = np.concatenate([common.fragment_occupied_data[int(partner)].boys_coeff for partner in partners], axis=1)
     if candidate.shape[1] != nocc:
         raise ValueError("Boys targets require a complete singleton partition")
     projected_pao = None

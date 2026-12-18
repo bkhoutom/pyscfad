@@ -68,13 +68,17 @@ def _manifest(path):
     return manifest
 
 
+def _check_manifest_fields(metadata, manifest, stage):
+    for name in ('format', 'format_version', 'equation_id', 'method',
+                 'base_digest', 'static_digest'):
+        if metadata.get(name) != manifest.get(name):
+            raise storage.RestartMismatchError(f'CC {stage} checkpoint {name} differs')
+
+
 def _saved_static(path, manifest):
     handle, metadata, reader = storage._read_hdf5(Path(path) / 'static.h5')
     try:
-        for name in ('format', 'format_version', 'equation_id', 'method',
-                     'base_digest', 'static_digest'):
-            if metadata.get(name) != manifest.get(name):
-                raise storage.RestartMismatchError(f'CC static checkpoint {name} differs')
+        _check_manifest_fields(metadata, manifest, 'static')
         if metadata.get('kind') != 'static':
             raise storage.RestartCorruptionError('CC static checkpoint has the wrong kind')
         selected = storage._decode_value(metadata['value'], reader)
@@ -95,6 +99,20 @@ def _close(current, saved, name, *, atol=ARRAY_ATOL, rtol=ARRAY_RTOL):
         raise storage.RestartMismatchError(
             f'restart reference {name} differs (max abs {error:.3g}, atol={atol}, rtol={rtol})')
     return float(np.max(np.abs(current - saved))) if current.size else 0.
+
+
+def _canonical_errors(mf, canonical):
+    """Compare occupations exactly and orbital and total energies in absolute Eh."""
+    errors = {}
+    for name, saved in canonical.items():
+        if name == 'mo_occ':
+            atol, rtol = 0., 0.
+        elif name in ('mo_energy', 'e_tot'):
+            atol, rtol = ENERGY_ATOL, 0.
+        else:
+            atol, rtol = ARRAY_ATOL, ARRAY_RTOL
+        errors[name] = _close(getattr(mf, name), saved, name, atol=atol, rtol=rtol)
+    return errors
 
 
 def _selection_check(current, saved, path='selection', numerical=False):
@@ -236,12 +254,15 @@ def _scf_settings(mf):
                     ('auxbasis', 'grid_level', 'fit_ovlp', 'integral_backend', 'accuracy')})
 
 
+def _canonical_reference(mf):
+    return {name: getattr(mf, name) for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')}
+
+
 def save_reference(manager, state):
     mf = state['mf']
     if not bool(mf.converged):
         raise storage.RestartMismatchError('cannot save unconverged SCF')
-    canonical = {name: getattr(mf, name) for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')}
-    scalars = dict(canonical=canonical, scf_settings=_scf_settings(mf))
+    scalars = dict(canonical=_canonical_reference(mf), scf_settings=_scf_settings(mf))
     if not hasattr(state.get('common'), 'fock'):
         # Normal domain checkpoints already contain common.fock. Reference-
         # only callers must also retain it for zero-Fock SCF reconstruction.
@@ -404,10 +425,7 @@ def load_scf_reference(checkpoint_dir, mol):
             'from saved orbitals. Legacy canonical hashes cannot recover a density.')
     handle, payload, reader = storage._read_hdf5(path)
     try:
-        for name in ('format', 'format_version', 'equation_id', 'method',
-                     'base_digest', 'static_digest'):
-            if payload.get(name) != manifest.get(name):
-                raise storage.RestartMismatchError(f'CC reference checkpoint {name} differs')
+        _check_manifest_fields(payload, manifest, 'reference')
         if (payload.get('kind') != 'record' or payload.get('stage') != 'cc-reference'
                 or storage._decode_value(payload.get('key'), reader) is not None):
             raise storage.RestartCorruptionError('invalid numerical SCF reference record')
@@ -454,10 +472,7 @@ def load_boys_reference(checkpoint_dir, mf, static, *, with_identity=False):
     _validate_scf_backend(mf, reference)
     if not bool(mf.converged):
         raise storage.RestartMismatchError('checkpoint restart requires converged SCF')
-    for name, value in reference['canonical'].items():
-        _close(getattr(mf, name), value, name,
-               atol=0. if name == 'mo_occ' else ENERGY_ATOL if name in ('e_tot', 'mo_energy') else ARRAY_ATOL,
-               rtol=0. if name in ('e_tot', 'mo_energy', 'mo_occ') else ARRAY_RTOL)
+    _canonical_errors(mf, reference['canonical'])
     coeff = reference['boys_coeff']
     if coeff is not None and (coeff.shape != np.shape(static.target_reference_coeff)
                               or not np.isfinite(coeff).all()):
@@ -528,8 +543,7 @@ def save_early_scf_reference(checkpoint_dir, mf, *, reference_energy=None, fock=
     if reference_energy is not None and (not np.isfinite(reference_energy)
             or abs(float(mf.e_tot) - reference_energy) > 1e-7):
         raise storage.RestartMismatchError('cold and warm SCF energies disagree')
-    canonical = {name: np.asarray(getattr(mf, name))
-                 for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')}
+    canonical = {name: np.asarray(value) for name, value in _canonical_reference(mf).items()}
     _validate_canonical(canonical, mf.mol)
     # Builders pass their already computed final Fock through stop_trace.
     # Standalone callers outside a capture may construct it once when saving.
@@ -627,7 +641,7 @@ def _legacy_reference(manager, state, static):
     overlap = np.asarray(common.s1e)
     projected = occupied @ (occupied.T.conj() @ overlap @ saved_targets)
     space_error = _close(projected, saved_targets, 'legacy active occupied space')
-    frame_error = _close(common.iao_coeff, saved_targets, 'legacy Boys orbital frame')
+    frame_error = _close(common.boys_coeff, saved_targets, 'legacy Boys orbital frame')
     # There is no original virtual/canonical reference to transport these bars.
     # Decode with normal integrity checks, then explicitly require them zero.
     templates = {k:state[k] for k in ('mf_bar','common_bar')} if 'mf_bar' in state else {}
@@ -663,11 +677,7 @@ def validate_reference(manager, state, static):
     # The reference file must really contain the original canonical values.
     if storage._encode_value(canonical) != _mapping(manager._manifest['base_summary'])['canonical']:
         raise storage.RestartCorruptionError('numerical SCF reference does not match the original identity')
-    errors = {}
-    for name, saved in canonical.items():
-        errors[name] = _close(getattr(state['mf'], name), saved, name,
-               atol=0. if name == 'mo_occ' else ENERGY_ATOL if name in ('e_tot','mo_energy') else ARRAY_ATOL,
-               rtol=0. if name in ('e_tot','mo_energy','mo_occ') else ARRAY_RTOL)
+    errors = _canonical_errors(state['mf'], canonical)
     if reference.trees:
         current = jax.tree_util.tree_leaves(state['common'])
         saved = jax.tree_util.tree_leaves(reference.trees['common'])
@@ -678,17 +688,10 @@ def validate_reference(manager, state, static):
 
 def run_payload(mf, frozen, *, driver, correlation_auxbasis=None):
     """Identify molecular preparation while static selections live in HDF5."""
-    mol = mf.mol
     with_df = getattr(mf, "with_df", None)
     payload = {
         "driver": driver,
-        "coords_bohr": np.asarray(mol.atom_coords()),
-        "atom_symbols": tuple(mol.atom_symbol(i) for i in range(mol.natm)),
-        "charge": int(mol.charge),
-        "spin": int(mol.spin),
-        "basis": getattr(mol, "_basis", None),
-        "ecp": getattr(mol, "_ecp", None),
-        "cart": bool(getattr(mol, "cart", False)),
+        **_molecular_inputs(mf.mol),
         "frozen": frozen,
         "scf_class": f"{type(mf).__module__}.{type(mf).__qualname__}",
         "mo_occ": np.asarray(mf.mo_occ),
@@ -728,8 +731,7 @@ def open_checkpoint(state, static, groups, *, checkpoint_dir, resume, options):
     payload = dict(reference=run_payload(state['mf'], static.mp2_static.frozen,
                                          driver='dlno-global-hf-cc-v1',
                                          **basis_kwargs(state.get('correlation_auxbasis'))),
-                   canonical={name: getattr(state['mf'], name)
-                              for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')},
+                   canonical=_canonical_reference(state['mf']),
                    native_version=native_version,
                    cc_convergence=(RCCSD.conv_tol, RCCSD.conv_tol_normt, RCCSD.max_cycle),
                    controls=static.controls_identity, options=options, groups=groups,
@@ -759,6 +761,9 @@ def open_checkpoint(state, static, groups, *, checkpoint_dir, resume, options):
     return manager
 
 
+_PROGRESS_ENERGIES = ('energy', 'baseline_energy', 'weak_energy')
+
+
 def restore_progress(manager, state, *, with_grad):
     if manager is None or not manager.resume:
         return 0, False, []
@@ -767,7 +772,7 @@ def restore_progress(manager, state, *, with_grad):
     if record is None:
         return 0, False, []
     from .ccsd import FragmentComponents
-    for name in ('energy', 'variance', 'baseline_energy', 'weak_energy'):
+    for name in _PROGRESS_ENERGIES:
         state[name] = record.scalars[name]
     if with_grad:
         state.update(record.trees)
@@ -778,9 +783,9 @@ def restore_progress(manager, state, *, with_grad):
 def save_progress(manager, state, records, next_group, weak_done, *, with_grad):
     if manager is None:
         return
-    scalars = {name: float(state.get(name, 0.))
-               for name in ('energy', 'variance', 'baseline_energy', 'weak_energy')}
-    scalars.update(next_group=int(next_group), weak_done=bool(weak_done),
+    scalars = {name: float(state.get(name, 0.)) for name in _PROGRESS_ENERGIES}
+    # Older readers require variance in the on-disk record.
+    scalars.update(variance=0., next_group=int(next_group), weak_done=bool(weak_done),
                    fragments=[asdict(item) for item in records])
     trees = {name: state[name] for name in ('mf_bar', 'common_bar')} if with_grad else {}
     manager.save_record('cc-progress', scalars=scalars, trees=trees)

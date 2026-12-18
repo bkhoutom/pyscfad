@@ -158,7 +158,7 @@ def _host_products(common, cached=None):
     """Shared S@PAO, PAO Gram and S@target products, with one host reverse."""
     _host_require_supported(common)
     s, p = np.asarray(common.s1e), np.asarray(common.pao_coeff)
-    targets = tuple(np.asarray(x.iao_coeff) for x in common.fragment_occupied_data)
+    targets = tuple(np.asarray(x.boys_coeff) for x in common.fragment_occupied_data)
     combined = np.concatenate(targets, axis=1) if targets else None
     offsets = np.cumsum([x.shape[1] for x in targets[:-1]])
     if cached is None:
@@ -179,6 +179,7 @@ def _host_products(common, cached=None):
             sbar += combined_bar @ combined.T
             target_result = tuple(np.split(s.T @ combined_bar, offsets, axis=1))
         common_bar = _host_zeros(common)
+        # NamedTuple replacement needs the original JAX field name.
         target_tree = tuple(x._replace(iao_coeff=b) for x, b in
                             zip(common_bar.fragment_occupied_data, target_result))
         return (common_bar._replace(s1e=sbar, pao_coeff=pbar, fragment_occupied_data=target_tree),)
@@ -352,7 +353,7 @@ def _host_fixed_screen(common, static, index, *, candidate=None, rhs=None):
     fragment = static.fragments[index]
     s = np.asarray(common.s1e)
     target_index = fragment.fragment_index
-    occupied = np.asarray(common.fragment_occupied_data[target_index].iao_coeff)
+    occupied = np.asarray(common.fragment_occupied_data[target_index].boys_coeff)
     if rhs is None:
         rhs = s @ occupied
     if candidate is not None:
@@ -372,7 +373,7 @@ def _host_fixed_screen(common, static, index, *, candidate=None, rhs=None):
         zbar = p @ gram_bar + sp_bar
         result.s1e[:] += pre_bar.s1e + zbar @ p.T + rhs_bar @ occupied.T
         result.pao_coeff[:, columns] += pre_bar.pao_coeff + sp @ gram_bar.T + s.T @ zbar
-        result.fragment_occupied_data[target_index].iao_coeff[:] += s.T @ rhs_bar
+        result.fragment_occupied_data[target_index].boys_coeff[:] += s.T @ rhs_bar
         return (result,)
     return value, pullback
 
@@ -702,14 +703,14 @@ def _prepare_weak_endpoint(mf, common, static, fragment_index, *, ao_moments=Non
         fragment = static.fragments[fragment_index]
         if products_preparation is None:
             occupied_index = fragment.fragment_index
-            target = np.asarray(common.fragment_occupied_data[occupied_index].iao_coeff)
+            target = np.asarray(common.fragment_occupied_data[occupied_index].boys_coeff)
             overlap = np.asarray(common.s1e)
             screen, target_pb = _host_fixed_target(common, preprojection,
                 overlap @ target, fragment, static.thresholds, fragment_index)
             def target_pullback(bar):
                 common_bar, candidate_bar, rhs_bar = target_pb(bar)
                 common_bar.s1e[:] += rhs_bar @ target.T
-                common_bar.fragment_occupied_data[occupied_index].iao_coeff[:] += overlap.T @ rhs_bar
+                common_bar.fragment_occupied_data[occupied_index].boys_coeff[:] += overlap.T @ rhs_bar
                 return common_bar, candidate_bar
             screen_pullback = _SharedPAOPullback(target_pullback, preprojection_pullback)
             return moments(mf, screen), (screen, screen_pullback)

@@ -71,6 +71,22 @@ Run `python -m pytest -q pyscfad/dlno/test` from the built checkout.
 The molecular regression blocks stochastic imports and checks MP2, D/W/V
 selection, fragment CC energies, coordinate gradients and serial restart.
 
+## Deterministic results and compatibility
+
+A fragment contributes its projected CCSD and optional triples energies
+minus its LIS MP2 energy. For a domain baseline, the weak-pair energy is
+already included in MP2. For a global baseline, the full active-space MP2
+energy is evaluated once. The public component records retain zero sample
+counts and standard errors for existing readers.
+
+Use the default triples partition for the symmetric half-Laplace calculation.
+Older input files and serial checkpoints keep their partition identifier.
+The Python solver uses the shared native extension through a private adapter.
+
+For localized occupied targets, use `boys_coeff` on the domain data and
+`boys_indices` on each fragment selection. Historical field names are retained in saved selections
+and JAX trees so that earlier deterministic checkpoints can be resumed.
+
 ## Calculation stages
 
 The public entry points are `dlno.kernel`, `dlno.value_and_grad` and their

@@ -109,17 +109,16 @@ def _dressing_cache_bytes(max_memory):
     return int(available)
 
 
-def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
-             workspace_gib=DEFAULT_TRIPLES_WORKSPACE_GIB, df_factors=None):
-    """Evaluate the quadrature and optionally sum input cotangents.
+def run_triples(inputs, nodes, weights, *, with_grad, max_memory,
+                workspace_gib=DEFAULT_TRIPLES_WORKSPACE_GIB, df_factors=None):
+    """Evaluate the symmetric Laplace triples energy and optional input cotangents.
 
     When DF factors are supplied, accumulate Lov, Loo and Lvv derivatives
     directly at each point in place of the three integral derivatives.
     """
     workspace_gib = _finite_control('workspace_gib', workspace_gib)
     from . import _native_triples as native
-    if not getattr(native, 'TRIPLES_CONFIGURABLE_WORKSPACE', False):
-        raise RuntimeError('Rebuild pyscfad/cc/cpp for configurable triples workspace')
+    native.require_workspace()
     start = time.perf_counter()
     inputs = tuple(np.asarray(x, dtype=np.float64) for x in inputs)
     nodes, weights = np.asarray(nodes), np.asarray(weights)
@@ -127,7 +126,7 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
         raise ValueError('Triples require matching nonempty nodes and weights')
     if not np.isfinite(weights).all():
         raise ValueError('Triples require finite quadrature weights')
-    engine = native.StableTriplesDressing(inputs, full_external=True, mrcc_partition=True)
+    engine = native.SymmetricDressing(inputs)
     no, nv = inputs[0].shape
     ns = inputs[8].shape[1]
     blocks = ns*no*(no+1)//2
@@ -142,10 +141,7 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
         batch = min(batch, max(1, int(cap*1024**2)//block_bytes))
     bars = TriplesBars(inputs, df_factors) if with_grad else None
     energies, prepare, kernel, pullback, build, singles, reverse = ([] for _ in range(7))
-    maxima = dict(resident_tensor_bytes=0, reverse_buffer_bytes=0,
-        deterministic_workspace_bytes=0, numerator_cache_peak_bytes=0,
-        rank_four_packing_bytes=0, sampling_threads=0, setup_threads=0,
-        occupied_block_batch_size=0, workspace_budget_bytes=0)
+    maxima = dict.fromkeys(native.PEAK_FIELDS, 0)
     calls = groups = builds = 0
     profile_grouped = os.environ.get('PYSCFAD_TRIPLES_PROFILE_GROUPED', '0') == '1'
     grouped_profile, grouped_spin, grouped_plan, grouped_jobs, grouped_commit = ([] for _ in range(5))
@@ -157,8 +153,9 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
         budget = int(min(workspace_gib * 1024**3,
                          max(0., max_memory-current_memory()[0])*1e6))
         tick = time.perf_counter()
-        result = native.triples_mrcc_point(prepared, float(weight), with_grad=with_grad,
-            workspace_limit_bytes=budget, block_batch_size=batch, profile_grouped=profile_grouped)
+        result = native.triples_point(
+            prepared, float(weight), with_grad=with_grad, workspace_limit_bytes=budget,
+            block_batch_size=batch, profile_grouped=profile_grouped)
         kernel.append(time.perf_counter()-tick)
         del prepared
         energies.append(result['energy'])
@@ -181,14 +178,13 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
             bars.add(contribution)
             del contribution
         pullback.append(time.perf_counter()-tick if with_grad else 0.)
-    # Keep the deterministic diagnostics compatible with the fragment API.
-    diagnostics = dict(standard_error=0., samples=0, pilot_samples=0, target_met=True,
-        adaptive=False, target_standard_error=0., mrcc_partition=True, mrcc_spin_expression=2024,
+    kernel_seconds = sum(kernel)
+    diagnostics = dict(
         asymmetric_dressing=False, one_sided_dressing=False, stable_dressing=True,
         native_dressing=True, streaming_quartic_memory=True, grouped_left_adjoint=True,
         shared_connected_numerator=True, laplace_points=len(nodes),
         laplace_nodes=nodes, laplace_weights=weights, point_weighted_energies=np.array(energies),
-        point_weighted_variances=np.zeros(len(nodes)), point_prepare_seconds=np.array(prepare),
+        point_prepare_seconds=np.array(prepare),
         point_pullback_seconds=np.array(pullback), point_kernel_seconds=np.array(kernel),
         point_connected_build_seconds=np.array(build), point_singles_seconds=np.array(singles),
         point_connected_reverse_seconds=np.array(reverse),
@@ -199,7 +195,7 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
         point_grouped_jobs_wall_seconds=np.array(grouped_jobs),
         point_grouped_commit_wall_seconds=np.array(grouped_commit),
         laplace_prepare_seconds=sum(prepare), laplace_pullback_seconds=sum(pullback),
-        production_seconds=sum(kernel), sampling_seconds=sum(kernel),
+        production_seconds=kernel_seconds,
         smooth_triples_seconds=time.perf_counter()-start,
         deterministic_blocks=builds, connected_build_blocks=builds, connected_gemm_calls=calls,
         connected_forward_flops=12*blocks*len(nodes)*nv**3*(nv+no),
@@ -208,7 +204,7 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
         diagonal_occupied_points=sum(engine.occupied_diagonal_at(float(t)) for t in nodes),
         diagonal_virtual_points=sum(engine.virtual_diagonal_at(float(t)) for t in nodes),
         selected_occupied_frame=engine.selected_occupied_frame,
-        **maxima)
+        **maxima, **native.legacy_diagnostics(len(nodes), kernel_seconds))
     return (jnp.asarray(sum(energies)), jax.tree_util.tree_map(jnp.asarray, diagnostics)), (
         bars.values if with_grad else None)
 
@@ -250,11 +246,7 @@ def make_solver(controls, grid, *, with_grad):
     from . import _native_triples as native
     controls = normalize_triples_controls(controls, ccsd_t=True)
     nodes, weights, _ = grid
-    capabilities = ('TRIPLES_DIAGONAL_VIRTUAL_DRESSING', 'TRIPLES_MRCC_PARTITION',
-                    'TRIPLES_DETERMINISTIC_BLOCKS', 'TRIPLES_QUADRATURE_STREAMING',
-                    'TRIPLES_GROUPED_ADJOINT')
-    if any(not getattr(native, name, False) for name in capabilities):
-        raise RuntimeError('Rebuild pyscfad/cc/cpp for deterministic triples')
+    native.require_deterministic()
     workspace_gib = controls.get('workspace_gib', DEFAULT_TRIPLES_WORKSPACE_GIB)
     max_memory = 0.
 
@@ -263,9 +255,9 @@ def make_solver(controls, grid, *, with_grad):
         if cache is not None:
             df_factors = inputs[2:5]
             inputs = (*inputs[:2], *cache, *inputs[5:])
-        return run_mrcc(inputs, nodes, weights, with_grad=with_grad,
-                        max_memory=max_memory, df_factors=df_factors,
-                        workspace_gib=workspace_gib)
+        return run_triples(inputs, nodes, weights, with_grad=with_grad,
+                           max_memory=max_memory, df_factors=df_factors,
+                           workspace_gib=workspace_gib)
 
     @jax.custom_vjp
     def evaluate(inputs, cache):

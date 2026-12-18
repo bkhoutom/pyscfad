@@ -43,7 +43,6 @@ PHASES = {
     'dlno.cc.shared_df_integral_pullback': ('Reverse', 'Domain'),
     'dlno.domain.common_pullback': ('Reverse', 'Domain'),
     'dlno.domain.scf_response': ('Reverse', 'SCF'),
-    'backward.local_DF_MO-coeff_backward': ('Reverse', 'Domain'),
     'dlno.cc.weak_forward': ('Forward', 'MP2'),
     'dlno.cc.weak_pullback': ('Reverse', 'MP2'),
     'dlno.domain.weak_prepare': ('Forward', 'Domain'),
@@ -54,6 +53,16 @@ for _scope in ('local DF', 'fragment DF', 'global DF'):
     for _operation in ('MO-coeff backward', 'AO2MO MO-coeff backward',
                        'integral derivative backward'):
         PHASES[f'backward.{_scope} {_operation}'.replace(' ', '_')] = ('Reverse', 'Domain')
+
+
+# Preserve the historical density row label for D, W and V calculations.
+# Each native record partitions one matrix timer into MP2 and density work.
+_MATRIX_TIMERS = {
+    'dlno.matrix.native_forward_timings': (
+        'dlno.cc.matrix_forward', ('propagation_seconds', 'amplitude_seconds')),
+    'dlno.matrix.native_reverse_timings': (
+        'dlno.cc.matrix_pullback', ('propagation_seconds', 'amplitude_seconds', 'reverse_seconds')),
+}
 
 
 def response(phase, fun, *args, **details):
@@ -144,28 +153,19 @@ def summarize(events, *, started=None, ended=None, complete=False):
     native_totals = defaultdict(lambda: defaultdict(float))
     for event in events:
         phase = event['phase']
+        if phase not in _MATRIX_TIMERS:
+            continue
+        parent, required = _MATRIX_TIMERS[phase]
         details = event.get('details', {})
         timing = details.get('timings', {})
-        if phase in ('dlno.matrix.native_forward_timings',
-                     'dlno.matrix.native_reverse_timings'):
-            for name, value in timing.items():
-                if name.endswith('_seconds'):
-                    native_totals[phase][name] += float(value)
-        if phase == 'dlno.matrix.native_forward_timings':
-            if not {'propagation_seconds', 'amplitude_seconds'} <= timing.keys():
-                continue
-            seconds = sum(float(timing.get(k, 0.)) for k in
-                          ('propagation_seconds', 'amplitude_seconds'))
-            source, dest = ('Forward', 'Density matrix (W)'), ('Forward', 'MP2')
-        elif phase == 'dlno.matrix.native_reverse_timings':
-            if not {'propagation_seconds', 'amplitude_seconds', 'reverse_seconds'} <= timing.keys():
-                continue
-            seconds = sum(float(timing.get(k, 0.)) for k in
-                          ('propagation_seconds', 'amplitude_seconds',
-                           'reverse_seconds'))
-            source, dest = ('Reverse', 'Density matrix (W)'), ('Reverse', 'MP2')
-        else:
+        for name, value in timing.items():
+            if name.endswith('_seconds'):
+                native_totals[phase][name] += float(value)
+        if not all(name in timing for name in required):
             continue
+        seconds = sum(float(timing[name]) for name in required)
+        source = PHASES[parent]
+        dest = (source[0], 'MP2')
         # A native checkpoint can precede completion of its containing timer
         # in a partial run. Defer its attribution until that timer is present.
         parents = [e for e in intervals if PHASES[e['phase']] == source
@@ -191,16 +191,14 @@ def summarize(events, *, started=None, ended=None, complete=False):
     known = sum(row['wall_seconds'] for row in rows)
     residual = max(0., elapsed-known)
     missing = []
-    for parent, detail in (('dlno.cc.matrix_forward', 'dlno.matrix.native_forward_timings'),
-                           ('dlno.cc.matrix_pullback', 'dlno.matrix.native_reverse_timings')):
-        required = {'propagation_seconds', 'amplitude_seconds'}
-        if parent.endswith('pullback'):
-            required.add('reverse_seconds')
+    for detail, (parent, fields) in _MATRIX_TIMERS.items():
+        required = set(fields)
         for interval in (e for e in intervals if e['phase'] == parent):
             receipts = [e for e in events if e['phase'] == detail
                         and interval['start_wall_s'] <= e['end_wall_s'] <= interval['end_wall_s']]
-            if not receipts or any(not required <= e['details'].get('timings', {}).keys()
-                                   for e in receipts):
+            if not receipts or any(
+                    not required <= e.get('details', {}).get('timings', {}).keys()
+                    for e in receipts):
                 missing.append(parent)
                 break
     return dict(accounting_version=2, complete=bool(complete), elapsed_seconds=elapsed,
@@ -216,7 +214,7 @@ def summarize(events, *, started=None, ended=None, complete=False):
         native_split_unavailable=missing,
         notes=[
             'Wall seconds; nested timers are partitioned, not summed.',
-            'MP2 and W share one pass: MP2 includes propagation/amplitudes; W includes density contractions and wrapper overhead.',
+            'MP2 includes propagation and amplitudes. The historical W row includes density contractions and wrapper overhead for all density types.',
             'CCSD(T) rows contain the incremental (T) work, excluding CCSD.',
             'The forward (T) timer includes the fused derivatives at each quadrature point. The reverse (T) timer covers pullback scaling.',
             'Weak-pair MP2 energy and derivatives are fused in one JIT executable; their shared row is measured once and cannot be split without changing execution.',

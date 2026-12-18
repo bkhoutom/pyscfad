@@ -2,18 +2,19 @@
 
 Only small replay metadata survives forward. The delayed pullback rebuilds
 amplitudes and uses the full matrix-exponential Frechet derivative, including
-within degenerate eigenspaces. Armadillo is not imported by this module.
+within degenerate eigenspaces.
 """
 from dataclasses import dataclass
 from time import perf_counter
 
 import numpy as np
+from pyscf.lib import num_threads
 from scipy.linalg import eigh
 from threadpoolctl import threadpool_limits
 
 from pyscfad.cc._native_kernels import _ccsd_kernels as cpp
 from ._solver_inputs import (
-    _matrix_aux_offsets, _matrix_targets, matrix_request_fingerprint,
+    ARRAY_NAMES, _matrix_aux_offsets, _matrix_targets, matrix_request_fingerprint,
     normalize_matrix_controls, normalize_mp2_controls, validate_full_inputs,
 )
 
@@ -38,18 +39,18 @@ def _request(foo, fvv, factors, targets, controls, offsets=None, matrix_kind="W"
     inputs = dict(foo=foo, fvv=fvv, B=factors)
     validate_full_inputs(inputs)
     settings = normalize_matrix_controls(controls, matrix_kind)
-    if settings['mode'] != 'deterministic':
-        raise ValueError('native W supports deterministic controls only')
     targets = _matrix_targets(dict(target_indices=targets), foo.shape[0])
     offsets = _matrix_aux_offsets(factors.shape[0], offsets, settings['auxiliary_group_size'])
-    fingerprint = matrix_request_fingerprint(inputs, dict(target_indices=targets), settings, offsets, matrix_kind=matrix_kind)
+    fingerprint = matrix_request_fingerprint(
+        inputs, dict(target_indices=targets), settings, offsets, matrix_kind=matrix_kind)
     return Replay(targets, settings, offsets, fingerprint, matrix_kind=matrix_kind)
 
 
 def _check_replay(foo, fvv, factors, replay):
     if not isinstance(replay, Replay) or replay.native_version != matrix_kernel_version:
         raise ValueError('native W replay version/type changed')
-    current = _request(foo, fvv, factors, replay.targets, replay.controls, replay.offsets, replay.matrix_kind)
+    current = _request(foo, fvv, factors, replay.targets, replay.controls,
+                       replay.offsets, replay.matrix_kind)
     if current.fingerprint != replay.fingerprint:
         raise ValueError('native W replay inputs or controls changed')
 
@@ -99,14 +100,15 @@ def _run(foo, fvv, factors, replay, seeds=None, *, per_target=False, sequential=
 
 def _result(raw, index, replay, *, timings=True):
     occupied, virtual = raw['occupied'][index], raw['virtual'][index]
-    diagnostics = dict(mode='deterministic', matrix_kind=replay.matrix_kind, target_indices=list(replay.targets),
-        global_seed=replay.controls['global_seed'], threads=replay.controls['threads'],
-        openmp_dynamic=raw['openmp_dynamic'],
-        native_version=matrix_kernel_version, effective_options=dict(occupied={}, virtual={}),
-        energy_standard_error=0., occupied_frobenius_se=0., virtual_frobenius_se=0.,
-        occupied_standard_error=np.zeros_like(occupied), virtual_standard_error=np.zeros_like(virtual),
-        occupied_target_met=True, virtual_target_met=True, pilot_draws=0, production_draws=0,
-        native_timings=raw['timings'] if timings else {})
+    diagnostics = dict(
+        mode='deterministic', matrix_kind=replay.matrix_kind,
+        target_indices=list(replay.targets), global_seed=replay.controls['global_seed'],
+        threads=replay.controls['threads'], openmp_dynamic=raw['openmp_dynamic'],
+        native_version=matrix_kernel_version, native_timings=raw['timings'] if timings else {},
+        # Scalar fields preserved in historical per-batch reports.
+        effective_options=dict(occupied={}, virtual={}), energy_standard_error=0.,
+        occupied_frobenius_se=0., virtual_frobenius_se=0., occupied_target_met=True,
+        virtual_target_met=True, pilot_draws=0, production_draws=0)
     return dict(energy=np.float64(raw['energy'][index]), occupied=occupied, virtual=virtual,
                 diagnostics=diagnostics, replay=replay)
 
@@ -116,20 +118,12 @@ def solve_matrices(foo, fvv, factors, targets, controls, *, aux_offsets=None, ma
     return _result(_run(foo, fvv, factors, replay), 0, replay)
 
 
-def _pullback(foo, fvv, factors, replay, energy, occupied, virtual):
+def pullback_matrices_with_timings(foo, fvv, factors, replay, energy, occupied, virtual):
     _check_replay(foo, fvv, factors, replay)
     nt = len(replay.targets)
     seeds = ([energy]*nt, [occupied]*nt, [virtual]*nt)
     raw = _run(foo, fvv, factors, replay, seeds)
-    return {key: raw[key] for key in ('foo', 'fvv', 'B')}, raw['timings']
-
-
-def pullback_matrices(*args):
-    return _pullback(*args)[0]
-
-
-def pullback_matrices_with_timings(*args):
-    return _pullback(*args)
+    return {key: raw[key] for key in ARRAY_NAMES}, raw['timings']
 
 
 def solve_orbital_matrices(foo, fvv, factors, targets, controls, *, aux_offsets=None):
@@ -141,7 +135,7 @@ def solve_orbital_matrices(foo, fvv, factors, targets, controls, *, aux_offsets=
 def pullback_orbital_matrices(foo, fvv, factors, replay, energies, occupied, virtuals):
     _check_replay(foo, fvv, factors, replay)
     raw = _run(foo, fvv, factors, replay, (energies, occupied, virtuals), per_target=True)
-    return {key: raw[key] for key in ('foo', 'fvv', 'B')}
+    return {key: raw[key] for key in ARRAY_NAMES}
 
 
 def begin_sequential_matrices(foo, fvv, factors, targets, controls, *, matrix_kind="W"):
@@ -164,6 +158,7 @@ def pullback_sequential_matrices(foo, fvv, factors, replay, rotation, rotation_p
     """One delayed replay, with the occupied-selection VJP between native stages."""
     _check_replay(foo, fvv, factors, replay)
     nt = len(replay.targets)
+
     def checked_pullback(bar):
         value = np.asarray(rotation_pullback(bar), dtype=np.float64)
         if value.shape != foo.shape or not np.isfinite(value).all():
@@ -171,25 +166,26 @@ def pullback_sequential_matrices(foo, fvv, factors, replay, rotation, rotation_p
         return np.require(value, requirements=['C', 'A'])
     raw = _run(foo, fvv, factors, replay, ([energy]*nt, [occupied]*nt, [virtual]*nt),
                occupied_rotation=rotation, rotation_pullback=checked_pullback)
-    return {key: raw[key] for key in ('foo', 'fvv', 'B')}, raw['timings']
+    return {key: raw[key] for key in ARRAY_NAMES}, raw['timings']
 
 
 def solve_selected(foo, fvv, factors, targets, controls, *, aux_offsets=None, with_grad=True):
+    """Accumulate the selected MP2 energy and optional input cotangents by batch."""
     controls = normalize_mp2_controls(controls)
-    from pyscf.lib import num_threads
-    controls.setdefault("threads", num_threads())
-    # These affect the old scalar scheduler, not the deterministic sum.
-    controls = {k:v for k,v in controls.items() if k not in ('canonical_fock', 'virtual_block_size')}
+    controls.setdefault('threads', num_threads())
+    # The native solver always uses full Fock blocks.
+    controls.pop('canonical_fock', None)
+    controls.pop('virtual_block_size', None)
     replay = _request(foo, fvv, factors, targets, controls, aux_offsets)
-    if not factors.shape[0] or not fvv.shape[0]:
-        return dict(energy=np.float64(0.), energy_standard_error=np.float64(0.),
-                    diagnostics=dict(mode='deterministic', native_version=matrix_kernel_version),
-                    cotangents={k: np.zeros_like(a) for k,a in zip(('foo','fvv','B'),(foo,fvv,factors))} if with_grad else {})
-    result = dict(energy=np.float64(0.), energy_standard_error=np.float64(0.),
-                  diagnostics=dict(mode='deterministic', native_version=matrix_kernel_version,
-                                   native_timings=[]), cotangents={})
+    diagnostics = dict(mode='deterministic', native_version=matrix_kernel_version)
+    bars = {}
     if with_grad:
-        result['cotangents'] = {k:np.zeros_like(a) for k,a in zip(('foo','fvv','B'),(foo,fvv,factors))}
+        bars = {k: np.zeros_like(a) for k, a in zip(ARRAY_NAMES, (foo, fvv, factors))}
+    result = dict(energy=np.float64(0.), energy_standard_error=np.float64(0.),
+                  diagnostics=diagnostics, cotangents=bars)
+    if not factors.shape[0] or not fvv.shape[0]:
+        return result
+    diagnostics['native_timings'] = []
     batch = replay.controls['target_batch_size'] or 1
     for first in range(0, len(replay.targets), batch):
         local = Replay(replay.targets[first:first+batch], replay.controls, replay.offsets, replay.fingerprint)
@@ -197,8 +193,7 @@ def solve_selected(foo, fvv, factors, targets, controls, *, aux_offsets=None, wi
         seeds = ([1.]*nt, np.zeros((nt,*foo.shape)), np.zeros((nt,*fvv.shape))) if with_grad else None
         raw = _run(foo, fvv, factors, local, seeds, energy_only=True)
         result['energy'] += np.float64(raw['energy'][0])
-        result['diagnostics']['native_timings'].append(raw['timings'])
-        if with_grad:
-            for key in result['cotangents']:
-                result['cotangents'][key] += raw[key]
+        diagnostics['native_timings'].append(raw['timings'])
+        for key in bars:
+            bars[key] += raw[key]
     return result

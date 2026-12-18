@@ -14,8 +14,8 @@ from pyscfad import lib
 def test_deterministic_workspace_control(value):
     supplied = {'workspace_gib': value}
     actual = _solver_inputs.normalize_triples_controls(supplied, ccsd_t=True)
-    assert actual == {'mode': 'deterministic', 'partition': 'mrcc',
-                      'workspace_gib': float(value)}
+    defaults = _solver_inputs.normalize_triples_controls(None, ccsd_t=True)
+    assert actual == dict(defaults, workspace_gib=float(value))
     assert supplied == {'workspace_gib': value}
 
 
@@ -24,18 +24,17 @@ def test_invalid_workspace_is_rejected(value):
     with pytest.raises(ValueError, match='workspace_gib.*finite and positive'):
         _solver_inputs.normalize_triples_controls({'workspace_gib': value}, ccsd_t=True)
     with pytest.raises(ValueError, match='workspace_gib.*finite and positive'):
-        ccsd_t.run_mrcc(fixture(selected=2), np.array([.37]), np.array([1.]),
-                             with_grad=False, max_memory=2000., workspace_gib=value)
+        ccsd_t.run_triples(fixture(selected=2), np.array([.37]), np.array([1.]),
+                           with_grad=False, max_memory=2000., workspace_gib=value)
 
 
 @pytest.mark.parametrize('with_grad', [False, True])
 def test_native_workspace_above_16_gib_preserves_energy_and_bars(with_grad):
-    engine = native.StableTriplesDressing(fixture(selected=2), full_external=True,
-                                        mrcc_partition=True)
+    engine = native.SymmetricDressing(fixture(selected=2))
     prepared = engine.prepare(.37)
-    default = native.triples_mrcc_point(prepared, with_grad=with_grad)
-    larger = native.triples_mrcc_point(prepared, with_grad=with_grad,
-                                      workspace_limit_bytes=68719476736)
+    default = native.triples_point(prepared, with_grad=with_grad)
+    larger = native.triples_point(prepared, with_grad=with_grad,
+                                  workspace_limit_bytes=68719476736)
     no, nv = prepared[0].shape
     ns = prepared[8].shape[0]
     # Only projected GV needs swapped pairs. T2O keeps both pair orders.
@@ -54,13 +53,13 @@ def test_workspace_cap_and_headroom_reach_native_without_changing_result(monkeyp
     monkeypatch.setattr(ccsd_t, 'current_memory', lambda: (0., 0.))
     inputs = fixture(selected=2)
     common = dict(with_grad=with_grad, max_memory=137438.953472)
-    baseline, expected_bars = ccsd_t.run_mrcc(inputs, np.array([.37]),
+    baseline, expected_bars = ccsd_t.run_triples(inputs, np.array([.37]),
                                                  np.array([1.]), **common)
     assert baseline[1]['workspace_budget_bytes'] == 17179869184
     for cap, total_mb, expected_budget in [(64., 137438.953472, 68719476736),
                                            (64., 10., 10000000),
                                            (1e-6, 2000., 1073)]:
-        (actual, diagnostics), bars = ccsd_t.run_mrcc(
+        (actual, diagnostics), bars = ccsd_t.run_triples(
             inputs, np.array([.37]), np.array([1.]), with_grad=with_grad,
             max_memory=total_mb, workspace_gib=cap)
         assert diagnostics['workspace_budget_bytes'] == expected_budget
@@ -75,8 +74,15 @@ def test_workspace_cap_and_headroom_reach_native_without_changing_result(monkeyp
 def test_old_native_module_requires_rebuild(monkeypatch):
     monkeypatch.delattr(native.cpp, 'TRIPLES_CONFIGURABLE_WORKSPACE', raising=False)
     with pytest.raises(RuntimeError, match='Rebuild.*workspace'):
-        ccsd_t.run_mrcc(fixture(selected=2), np.array([.37]), np.array([1.]),
-                             with_grad=False, max_memory=2000., workspace_gib=64.)
+        ccsd_t.run_triples(fixture(selected=2), np.array([.37]), np.array([1.]),
+                           with_grad=False, max_memory=2000., workspace_gib=64.)
+
+
+def test_missing_deterministic_kernel_feature_requires_rebuild(monkeypatch):
+    monkeypatch.delattr(native.cpp, 'TRIPLES_GROUPED_ADJOINT')
+    grid = np.array([.37]), np.array([1.]), {}
+    with pytest.raises(RuntimeError, match='Rebuild.*deterministic triples'):
+        make_solver(None, grid, with_grad=True)
 
 
 def test_solver_forwards_workspace_control(monkeypatch):
@@ -90,6 +96,13 @@ def test_solver_forwards_workspace_control(monkeypatch):
                                  t1=t1, t2=t2)
     assert np.isfinite(energy)
     assert diagnostics['workspace_budget_bytes'] == 68719476736
+    # Keep the historical diagnostic fields in fragment records.
+    assert diagnostics['standard_error'] == diagnostics['target_standard_error'] == 0.
+    assert diagnostics['samples'] == diagnostics['pilot_samples'] == 0
+    assert diagnostics['target_met'] and not diagnostics['adaptive']
+    assert diagnostics['sampling_seconds'] == diagnostics['production_seconds']
+    assert diagnostics['sampling_threads'] == diagnostics['setup_threads']
+    np.testing.assert_array_equal(diagnostics['point_weighted_variances'], np.zeros(1))
 
 
 def test_multiple_batches_and_minimum_workspace_preserve_prepared_bars(monkeypatch):
@@ -101,12 +114,12 @@ def test_multiple_batches_and_minimum_workspace_preserve_prepared_bars(monkeypat
               (no, nv, no, no), (no, nv, no, nv), (no, nv)]
     inputs = tuple(rng.normal(scale=.1, size=shape) for shape in shapes)
     inputs += (np.diag(-np.linspace(.3, 1.2, no)), np.diag([.2, 1.]), np.eye(no)[:, :3])
-    engine = native.StableTriplesDressing(inputs)
+    engine = native.SymmetricDressing(inputs)
     prepared = engine.prepare(.37)
 
     def point(budget):
-        return native.triples_mrcc_point(prepared, -.2, with_grad=True,
-                                         workspace_limit_bytes=budget, block_batch_size=128)
+        return native.triples_point(prepared, -.2, with_grad=True,
+                                    workspace_limit_bytes=budget, block_batch_size=128)
 
     minimum, full = point(0), point(2**28)
     assert minimum['occupied_block_batch_size'] == 1
@@ -121,7 +134,7 @@ def test_multiple_batches_and_minimum_workspace_preserve_prepared_bars(monkeypat
     # The public runner also has a partial final batch for 135 occupied blocks.
     expected_bars = engine.pullback(.37, full['cotangents'])
     for with_grad in (False, True):
-        (energy, diagnostics), bars = ccsd_t.run_mrcc(
+        (energy, diagnostics), bars = ccsd_t.run_triples(
             inputs, np.array([.37]), np.array([-.2]), with_grad=with_grad, max_memory=2000.)
         assert diagnostics['occupied_block_batch_size'] == 32
         np.testing.assert_allclose(energy, full['energy'], rtol=3e-12, atol=3e-13)

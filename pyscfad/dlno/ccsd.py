@@ -1,8 +1,21 @@
-"""Physical Boys-fragment CCSD(T) corrections with shared MP2 energy/response.
+"""Deterministic DLNO-CCSD and DLNO-CCSD(T) energies and nuclear gradients.
 
-Discrete domains and LIS ranks are fixed. D, W or V chooses each LIS in its
-extended domain. The solver uses normalized projections of the original
-Boys targets into that domain.
+Each physical fragment F replaces the MP2 contribution in its local
+interacting space (LIS) with a projected coupled-cluster energy.
+
+.. code-block:: text
+
+    E_corr = E_MP2(base) + sum_F [E_CCSD(F) + E_triples(F) - E_MP2(LIS, F)]
+
+The triples increment vanishes for CCSD. The projection uses the normalized
+Boys targets in the extended domain (ED). Fragments may share an ED while
+retaining separate LIS corrections. With ``boys_grouping='atom_singleton'``,
+the Boys orbitals of an atom share a domain and each has its own correction.
+
+:func:`build_static_selections` specifies the spaces for :func:`kernel`
+and :func:`value_and_grad`. Gradients hold domain membership, ranks, anchors
+and quadratures fixed. They include the response of the orbitals, density
+matrices and projectors within those choices.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -54,7 +67,12 @@ def _clear_jax_caches(stage, *live_results, **metadata):
 
 @dataclass(frozen=True)
 class CCSDSelections:
-    """Fixed LIS choices and the scientific settings used to select them."""
+    """Reference settings and per-fragment LIS choices.
+
+    A new selection has a pending ``selection_options`` mapping. The solver
+    can choose orbitals one fragment at a time. For reuse across geometries,
+    :func:`materialize_static_selections` fills all slots and clears the mapping.
+    """
     lis_static: object
     controls_identity: tuple
     schema_version: int = CC_SELECTIONS_SCHEMA_VERSION
@@ -76,7 +94,12 @@ class CCSDSelections:
 
 @dataclass(frozen=True)
 class FragmentComponents:
-    """Projected energies and solver diagnostics for one physical fragment."""
+    """Projected correlation energies (hartree) for one physical fragment.
+
+    ``e_triples`` is the (T) increment alone. ``matrix_energy_diagnostic``
+    is the full-ED MP2 energy for D or W, distinct from the LIS subtraction
+    ``e_mp2_lis``. V supplies no domain energy.
+    """
 
     fragment_index: int
     e_mp2_lis: float
@@ -104,10 +127,10 @@ class FragmentComponents:
 
 @dataclass(frozen=True)
 class CCSDComponents:
-    """Correlation energies in Hartree for a domain or global MP2 baseline.
+    """Correlation energies in hartree for a domain or global MP2 baseline.
 
-    The domain baseline includes the weak-pair contribution. Each fragment
-    replaces its MP2 energy in the local interacting space with CCSD(T).
+    ``e_mp2_base`` already includes ``e_mp2_weak`` for the domain baseline.
+    For global MP2 all active pairs enter directly and ``e_mp2_weak`` is zero.
     """
 
     e_mp2_base: float
@@ -142,6 +165,8 @@ class CCSDComponents:
         """Return the zero uncertainty recorded for deterministic triples."""
         return sum(f.triples_standard_error**2 for f in self.fragments)**.5
 
+
+# Selection settings and compatibility with saved calculations
 
 def _cc_solver_options(cc_solver, lis_aux_svd_tol=None):
     """Validate solver choice and normalize the optional local DF cutoff."""
@@ -207,7 +232,8 @@ def _validate_run(static, baseline_controls, matrix_controls, mp2_grid=None):
     if not isinstance(static, CCSDSelections):
         raise TypeError('static must be CCSDSelections from build_static_selections')
     if vars(static).get('schema_version') != CC_SELECTIONS_SCHEMA_VERSION:
-        raise ValueError('incompatible CC selection schema. Rebuild domain-space LIS selections')
+        raise ValueError(
+            'incompatible CC selection schema. Rebuild domain-space LIS selections')
     if static.lis_static.smooth_frames is None or static.lis_static.triples_grid is None:
         raise ValueError('only smooth LIS treatment is supported. Rebuild smooth selections')
     if static.mp2_grid is None:
@@ -219,7 +245,8 @@ def _validate_run(static, baseline_controls, matrix_controls, mp2_grid=None):
         baseline_controls, matrix_controls, static.mp2_grid if mp2_grid is None else mp2_grid,
         static.lis_static.matrix_kind)
     if static.selection_options is None and any(f is None for f in static.fragments):
-        raise ValueError('CC selections must include every physical fragment. Rebuild selections')
+        raise ValueError(
+            'CC selections must include every physical fragment. Rebuild selections')
     if _scientific_identity(baseline, matrix) != static.controls_identity:
         raise ValueError('scientific controls differ from the saved LIS selection')
     return baseline, matrix
@@ -245,6 +272,8 @@ def _bar_norm(*trees):
     return float(np.sqrt(sum(squares)))
 
 
+# Reference selections and fixed-rank replay
+
 def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
                             baseline_controls=None, matrix_controls=None, mp2_grid=None,
                             internal_rank_threshold=1e-6, merge_identical=True,
@@ -252,57 +281,53 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
                             correlation_auxbasis=None, sequential_virtual=False,
                             scale_lis_by_target_count=False, matrix_kind='W',
                             baseline_kind='domain'):
-    """Record physical-fragment LIS cutoffs and controls for D, W or V selection.
+    """Set up fragment LIS selection from a converged mean field and Boys domains.
 
-    ``baseline_kind='global'`` evaluates full-active-space MP2
-    once using ``baseline_controls`` and the saved MP2 Laplace grid. Pair
-    screening still defines domains, but no weak-pair energy is added.
-    The scalar MP2 and matrix controls are independent.
-    ``matrix_kind='V'`` requires this baseline and builds direct Coulomb Gram
-    matrices without amplitudes, denominators or exchange. V uses the existing
-    LIS cutoffs in Eh**2, with unit occupied and half-summed virtual Gram
-    normalization. V supplies no domain MP2 energy. When D or W uses a
-    global baseline, its domain energies are diagnostic only.
+    Pass ``DomainSelections`` as ``mp2_static``. The returned :class:`CCSDSelections`
+    defers density construction until each fragment is solved. To reuse ranks,
+    anchors and grids for finite differences, call :func:`materialize_static_selections`
+    once at the reference geometry.
 
-    ``matrix_kind='W'`` is the default. ``'D'`` selects the MP2 amplitude-density
-    matrices and evaluates the domain MP2 scalar explicitly from amplitudes and
-    bare integrals. Both providers return energy and densities together and
-    combine their responses in one delayed pullback. D and W cutoffs are used
-    as supplied and are not numerically interchangeable.
+    Selection matrices
+        ``matrix_kind='W'`` (default) uses energy-weighted matrices. Half the
+        sum of the occupied and virtual traces gives the domain MP2 energy.
+        ``'D'`` uses MP2 amplitude densities and contracts the amplitudes with
+        bare integrals for the energy. D and W require different cutoff scales.
 
-    With ``sequential_virtual=True``, W and D select occupied orbitals first,
-    then rebuild the virtual matrix with the retained occupied projector.
-    The full-ED MP2 energy and occupied matrix remain unchanged. D projects
-    the full-ED amplitudes on both density legs. W projects the amplitude and
-    bare-integral legs.
-    Gradients include the retained occupied projector, targets and ED frame
-    response at fixed selection ranks.
+        ``'V'`` uses direct Coulomb Gram matrices without amplitudes, exchange
+        or denominators. The occupied Gram has unit weight and the virtual
+        Gram averages the two virtual legs. Cutoffs are in hartree squared.
+        V supplies no MP2 energy and requires ``baseline_kind='global'``.
 
-    ``scale_lis_by_target_count=True`` multiplies both cutoffs by the original
-    physical target LMO count, including before sequential virtual construction.
+    Ranks and orbitals
+        Keep eigenvalues whose absolute values exceed ``thresh_occ`` and
+        ``thresh_vir`` in the corresponding orthonormal ED spaces. A zero
+        cutoff retains the full space. The normalized Boys targets are
+        always retained. ``scale_lis_by_target_count=True`` multiplies both
+        thresholds by the fragment's original number of targets.
 
-    Use the run's ``correlation_auxbasis`` for density factors. ``None`` uses the
-    SCF fit, or inherits the fit inside a driver-owned selection callback.
-    ``mp2_static`` is a concrete Boys ``DomainSelections``. Absolute density
-    eigenvalue cutoffs select the occupied and virtual spaces.
+        With ``sequential_virtual=True``, D and W select the occupied space
+        first. Its projector acts on both amplitudes for D and on the
+        amplitude and integral for W when forming the virtual matrix.
+        The occupied matrix and full-ED MP2 energy stay unchanged. Gradients
+        include the projector response at fixed rank.
 
-    The solver uses smooth anchored frames with full occupied and virtual
-    Fock matrices. Differentiation includes density subspace and AO overlap
-    response at fixed ranks, anchors and quadratures.
+    Baseline and quadrature
+        ``baseline_kind='domain'`` combines strong-domain energies and weak
+        pairs. ``'global'`` evaluates MP2 once in the entire active space.
+        In that case D and W domain energies serve only as diagnostics.
 
-    ``mp2_grid=(roots, weights)`` overrides the global fitted MP2/density grid
-    saved by domain selection. ``None`` reuses that grid. Supply quadrature
-    keys only through ``mp2_grid``. Each LIS has its own triples grid fitted
-    to triple-excitation denominators. ``triples_laplace_points`` defaults to four.
+        MP2 and the D/W matrices share the saved MP2 grid. To override it,
+        pass ``mp2_grid=(roots, weights)`` independently of
+        ``baseline_controls`` and ``matrix_controls``. Each LIS has a
+        separate (T) grid fitted to triple-excitation denominators with
+        ``triples_laplace_points`` points (default four).
 
-    This function records selection settings without building matrices. Each
-    fragment builds its matrices once in production, selects its LIS and fits its
-    independent (T) grid, then reuses that result in CCSD(T) and the pullback.
-    Occupied and virtual LNO eigenproblems use compact orthonormal
-    extended-domain coordinates and preserve the normalized projections of
-    the physical Boys targets. Zero cutoffs retain the full ED.
-    Energies and gradients reuse resident H_ED by default. Set
-    ``PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE=direct`` for regeneration.
+    Density fitting
+        Use the same ``correlation_auxbasis`` for selection and solution.
+        ``None`` uses the SCF fit or inherits the driver's correlation fit
+        inside a selection callback. To regenerate local factors instead of
+        retaining them, set ``PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE=direct``.
     """
     if matrix_kind not in ('D', 'W', 'V'):
         raise ValueError("matrix_kind must be 'D', 'W' or 'V'")
@@ -336,16 +361,20 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
     physical = _cc_groups(mp2_static)
     selections = [None] * len(physical)
     frames, grids = [None] * len(physical), [None] * len(physical)
-    lis = LISSelections(mp2_static, thresh_occ, thresh_vir,
-        internal_rank_threshold, tuple(selections),
-        tuple(frames), tuple(grids), sequential_virtual=sequential_virtual,
-        scale_lis_by_target_count=scale_lis_by_target_count, matrix_kind=matrix_kind)
-    return CCSDSelections(lis, _scientific_identity(baseline, matrix),
+    lis = LISSelections(
+        mp2_static, thresh_occ, thresh_vir, internal_rank_threshold,
+        tuple(selections), tuple(frames), tuple(grids),
+        sequential_virtual=sequential_virtual,
+        scale_lis_by_target_count=scale_lis_by_target_count, matrix_kind=matrix_kind,
+    )
+    return CCSDSelections(
+        lis, _scientific_identity(baseline, matrix),
         selection_options=dict(indices=tuple(indices),
-            triples_laplace_points=triples_laplace_points),
+                               triples_laplace_points=triples_laplace_points),
         correlation_basis_identity=identity,
         mp2_grid=saved_grid, mp2_grid_diagnostics=grid_diagnostics,
-        baseline_kind=baseline_kind)
+        baseline_kind=baseline_kind,
+    )
 
 
 def materialize_static_selections(mf, static, *, baseline_controls=None, matrix_controls=None,
@@ -382,7 +411,8 @@ def materialize_static_selections(mf, static, *, baseline_controls=None, matrix_
             static, (_, host, _, frame) = _prepare_cc_group(
                 state, static, group, baseline, with_grad=False)
             fragments = _group_cc_fragments(static, group)
-            batch = _orbital_matrix_batch(static, fragments, frame, host, matrix, with_grad=False)
+            batch = _orbital_matrix_batch(
+                static, fragments, frame, host, matrix, with_grad=False)
             for slot, (index, targets) in enumerate(fragments):
                 forward = batch.forwards[slot] if batch is not None else None
                 forward, _ = _fragment_matrix_forward(
@@ -391,6 +421,7 @@ def materialize_static_selections(mf, static, *, baseline_controls=None, matrix_
                 if 'energy' in forward:
                     energies[index] = float(forward['energy'])
                 chosen = _select_current_fragment(state, static, index, group, frame, forward)
+                # Keep the selection settings available for the remaining fragments.
                 static = replace(chosen, selection_options=options)
                 del forward
             shared.finish()
@@ -457,9 +488,9 @@ def _select_fragment_lis(mf, common, domains, index, group, frame, forward, *,
 
     def build(current, data, blocks, coeff):
         current_frame = frame._replace(occupied_coeff=coeff[0], virtual_coeff=coeff[1])
-        selected = build_fragment_lis(current, data, partial_lis, index,
-            matrices=blocks, frame=current_frame, frame_fragment_index=group.representative_index,
-            frame_selector=choose_frame)
+        selected = build_fragment_lis(
+            current, data, partial_lis, index, matrices=blocks, frame=current_frame,
+            frame_fragment_index=group.representative_index, frame_selector=choose_frame)
         return _SolverLIS.from_lis(selected)
 
     with resource_profile.section('dlno.lis.build', frag=index+1):
@@ -475,8 +506,12 @@ def _select_fragment_lis(mf, common, domains, index, group, frame, forward, *,
         jax.block_until_ready(coefficients)
         if all(coeff.shape[1] for coeff in coefficients):
             frames = tuple(chosen_frames)
-            spectra = [numpy.linalg.eigvalsh(item.anchor.T @
-                numpy.asarray(common.fock) @ item.anchor) for item in frames]
+            # Only the quadrature fit uses eigenvalues. The solver keeps
+            # both Fock blocks in the smoothly transported LIS basis.
+            spectra = [
+                numpy.linalg.eigvalsh(item.anchor.T @ numpy.asarray(common.fock) @ item.anchor)
+                for item in frames
+            ]
     if frames is not None:
         with resource_profile.section('dlno.lis.fit_grid', frag=index+1):
             grid = build_triples_grid(*spectra, points=triples_laplace_points)
@@ -492,7 +527,7 @@ def _fragment_lis_cutoffs(static, index):
 
 def _select_current_fragment(state, static, index, group, frame, forward, *,
                              prepared_lis=None, with_grad=False):
-    """Create this fragment's immutable selection while its input VJP is live."""
+    """Reuse the saved LIS or select it while this fragment's inputs are live."""
     if static.fragments[index] is not None:
         return static
     options = static.selection_options
@@ -513,10 +548,18 @@ def _select_current_fragment(state, static, index, group, frame, forward, *,
     return replace(static, lis_static=lis, selection_options=None)
 
 
+# Projected CCSD(T) solver for one physical fragment
+
 @jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class _SolverLIS:
-    """Compact occupied/virtual LIS inputs with frozen labels kept static."""
+    """Differentiable solver inputs with fixed orbital labels.
+
+    Each coefficient matrix has one row per molecular AO. The columns of
+    ``mo_coeff`` are the occupied LIS followed by the virtual LIS.
+    ``fragment_boys_coeff`` has one column per normalized target.
+    ``frozen`` is static metadata in the JAX tree.
+    """
     mo_coeff: object
     fragment_boys_coeff: object
     active_occupied_coeff: object
@@ -540,19 +583,24 @@ class _SolverLIS:
 def _build_solver_lis(mf, common, static, fragment_index, matrices, frame, representative):
     from .lis import build_fragment_lis
     if not resource_profile.enabled():
-        return build_fragment_lis(mf, common, static, fragment_index,
-            matrices=matrices, frame=frame, frame_fragment_index=representative)
+        return build_fragment_lis(
+            mf, common, static, fragment_index, matrices=matrices,
+            frame=frame, frame_fragment_index=representative)
+
     # Differentiate only numerical outputs used by the solver. Frozen labels
     # come from the existing constructor and remain static pytree metadata.
     frame_metadata = frame._replace(occupied_coeff=None, virtual_coeff=None)
 
     def build(current, data, blocks, occupied, virtual):
         current_frame = frame_metadata._replace(occupied_coeff=occupied, virtual_coeff=virtual)
-        lis = build_fragment_lis(current, data, static, fragment_index,
-            matrices=blocks, frame=current_frame, frame_fragment_index=representative)
+        lis = build_fragment_lis(
+            current, data, static, fragment_index, matrices=blocks,
+            frame=current_frame, frame_fragment_index=representative)
         return _SolverLIS.from_lis(lis)
+
     with resource_profile.section('dlno.lis.build', frag=fragment_index+1):
-        lis = profile_response('dlno.lis.pullback', build, mf, common, matrices,
+        lis = profile_response(
+            'dlno.lis.pullback', build, mf, common, matrices,
             frame.occupied_coeff, frame.virtual_coeff, frag=fragment_index+1)
         jax.block_until_ready(lis)
     return lis
@@ -562,7 +610,12 @@ def _solve_fragment(mf, common, static, fragment_index, matrices, group, *,
                     verbose_imp, ccsd_t, triples_controls=None, with_grad=False,
                     vvvv_direct=False, frame=None, correlation_auxbasis=None,
                     df_compressor=None, prepared_lis=None):
-    """Return MP2-LIS, CCSD and triples, with diagnostics when requested."""
+    """Return projected LIS MP2, CCSD and (T) energies for one fragment.
+
+    The projection ``C_target.T @ S @ C_occ`` has one row per normalized
+    Boys target and one column per occupied LIS orbital. All three terms
+    use this projection and the same LIS, including the MP2 subtraction.
+    """
     representative = group.representative_index
     if frame is None:
         frame = build_boys_ed_frame(common, static.mp2_static, representative)
@@ -575,9 +628,11 @@ def _solve_fragment(mf, common, static, fragment_index, matrices, group, *,
         values = (zero, zero, zero)
         return (values, {}) if df_compressor is not None or ccsd_t else values
     fragment = static.mp2_static.fragments[representative]
-    metadata = dict(fragment_index=int(fragment_index),
-                    extended_primary_domain=numpy.asarray(fragment.extended_atoms, dtype=numpy.int32),
-                    auxiliary_domain=numpy.asarray(fragment.pao_center_atoms, dtype=numpy.int32))
+    metadata = dict(
+        fragment_index=int(fragment_index),
+        extended_primary_domain=numpy.asarray(fragment.extended_atoms, dtype=numpy.int32),
+        auxiliary_domain=numpy.asarray(fragment.pao_center_atoms, dtype=numpy.int32),
+    )
     options = basis_kwargs(correlation_auxbasis)
     options['active_nocc'] = lis.active_occupied_coeff.shape[1]
     if df_compressor is not None:
@@ -602,6 +657,8 @@ def _solve_fragment(mf, common, static, fragment_index, matrices, group, *,
     return (result, {}) if df_compressor is not None and not ccsd_t else result
 
 
+# Shared ED preparation, fragment corrections and response
+
 @contextmanager
 def _group_df_scope(state, static, group, *, with_grad):
     from pyscfad.lno import _df_shared
@@ -618,7 +675,12 @@ def _group_df_scope(state, static, group, *, with_grad):
 def _run_group(state, static, group, baseline_controls, matrix_controls, *,
                with_grad, verbose_imp, ccsd_t, triples_controls=None,
                vvvv_direct=False, lis_aux_svd_tol=None):
-    """Optionally join all local DF producer responses for this domain."""
+    """Accumulate the domain's density-fitting (DF) response once.
+
+    Each fragment contributes to the same local three-center integrals
+    and auxiliary metric. Finish their coordinate derivative only after
+    the final fragment has contributed its integral derivatives.
+    """
     options = dict(with_grad=with_grad, verbose_imp=verbose_imp, ccsd_t=ccsd_t,
                    triples_controls=triples_controls, vvvv_direct=vvvv_direct)
     if lis_aux_svd_tol:
@@ -640,6 +702,7 @@ def _run_group(state, static, group, baseline_controls, matrix_controls, *,
 
 
 def _prepare_cc_group(state, static, group, baseline_controls, *, with_grad):
+    """Propagate any newly resolved ED labels to the group's LIS selections."""
     with resource_profile.section('dlno.cc.prepare'):
         prepared = domain_mp2._prepare(
             state, static.mp2_static, group, baseline_controls, with_grad, return_frame=True)
@@ -650,6 +713,7 @@ def _prepare_cc_group(state, static, group, baseline_controls, *, with_grad):
 
 
 def _orbital_matrix_batch(static, fragments, frame, host, matrix_controls, *, with_grad):
+    """Batch independent W matrices for single targets sharing an atom domain."""
     lis = getattr(static, 'lis_static', None)
     if (getattr(static.mp2_static, 'boys_grouping', None) != 'atom_singleton'
             or getattr(lis, 'sequential_virtual', False) or not fragments):
@@ -666,6 +730,12 @@ def _orbital_matrix_batch(static, fragments, frame, host, matrix_controls, *, wi
 
 def _fragment_matrix_forward(state, static, frame, host, index, targets, matrix_controls, *,
                              with_grad, forward):
+    """Build the two square ED blocks, optionally reusing a batched result.
+
+    In sequential selection, the rotation maps retained occupied coordinates
+    into the ED occupied basis. Save its pullback for the dependence of the
+    virtual block on the occupied subspace.
+    """
     lis = getattr(static, 'lis_static', None)
     sequential = getattr(lis, 'sequential_virtual', False)
     matrix_kind = getattr(lis, 'matrix_kind', 'W')
@@ -692,7 +762,12 @@ def _fragment_matrix_forward(state, static, frame, host, index, targets, matrix_
 def _fragment_correction(state, static, group, index, frame, matrices, frame_coeff,
                          prepared_lis, *, with_grad, verbose_imp, ccsd_t,
                          triples_controls, vvvv_direct, lis_aux_svd_tol):
-    """Replace LIS MP2 by CCSD(T) and consume the CC pullback before density replay."""
+    """Evaluate the projected CCSD(T) minus MP2 energy and its derivatives.
+
+    For a newly selected LIS, return a separate derivative with respect
+    to its orbitals. For saved selections, rebuild orbitals inside the
+    differentiated function so their response is already included.
+    """
     compressor = make_compressor(lis_aux_svd_tol) if lis_aux_svd_tol else None
 
     def correction(mf, common, blocks, coeff, lis):
@@ -725,6 +800,7 @@ def _fragment_correction(state, static, group, index, frame, matrices, frame_coe
 
 def _fragment_components(index, static, forward, auxiliary, direct_norm, ccsd_t):
     """Store scalar energies and host diagnostics without retaining solver arrays."""
+
     def host_value(value):
         value = numpy.asarray(value)
         return value.item() if value.ndim == 0 else value.tolist()
@@ -740,7 +816,9 @@ def _fragment_components(index, static, forward, auxiliary, direct_norm, ccsd_t)
         float(forward['energy']) if 'energy' in forward else None,
         *_fragment_dimensions(static, index), direct_host_bar_norm=direct_norm,
         matrix_diagnostics=density, triples_method='deterministic' if ccsd_t else 'none',
-        triples_timings={k: v for k, v in diagnostics.items() if k.endswith('_seconds')} or None,
+        triples_timings={
+            k: v for k, v in diagnostics.items() if k.endswith('_seconds')
+        } or None,
         triples_diagnostics=diagnostics or None, ccsd_diagnostics=cc,
         auxiliary_compression=compression)
 
@@ -748,13 +826,18 @@ def _fragment_components(index, static, forward, auxiliary, direct_norm, ccsd_t)
 def _run_group_responses(state, static, group, baseline_controls, matrix_controls, *,
                          with_grad, verbose_imp, ccsd_t, triples_controls=None,
                          vvvv_direct=False, lis_aux_svd_tol=None):
-    """Complete one owned group's preparation, baseline and physical-fragment responses.
+    """Evaluate all physical fragments sharing one ordered ED frame.
 
-    All process-local VJPs and matrix replay records are consumed here. Only
-    scalar component records and the accumulated numerical host bars survive.
-    One preparation pullback consumes the sum of its input cotangents and
-    direct LIS frame cotangents. The domain frame and its reverse are shared
-    by domain MP2/density and every physical-fragment correction in this group.
+    The group supplies occupied and virtual AO coefficients, the two Fock
+    blocks and the DF factors ``B[P, i, a]`` (auxiliary, occupied, virtual).
+    Each fragment selects an LIS and projects the correlation energy onto
+    its own Boys targets. Only a domain baseline adds the ED MP2 energy.
+
+    A bar denotes the derivative of the energy with respect to an array.
+    Accumulate the direct mean-field and common-data derivatives in
+    ``state``. Sum the derivatives of the solver inputs and the frame
+    coefficients separately, then apply the shared preparation pullback
+    once. Fragment solver arrays can be released before the next solve.
     """
     from pyscfad.lno._df_shared import release_consumed_inputs
     sequential = getattr(getattr(static, "lis_static", None), "sequential_virtual", False)
@@ -773,6 +856,9 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
     orbital_batch = _orbital_matrix_batch(static, fragments, frame, host, matrix_controls,
                                           with_grad=with_grad)
     orbital_bars = []
+
+    # slot indexes the batch, index identifies the physical fragment,
+    # and targets are occupied columns in this group's ED frame.
     for slot, (index, targets) in enumerate(fragments):
         forward = orbital_batch.forwards[slot] if orbital_batch is not None else None
         forward, rotation_tape = _fragment_matrix_forward(
@@ -781,11 +867,13 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
         domain_baseline = getattr(static, 'baseline_kind', 'domain') == 'domain'
         if domain_baseline:
             state['energy'] = state['energy'] + forward['energy']
-            state['baseline_energy'] = state.get('baseline_energy', 0.) + float(forward['energy'])
+            state['baseline_energy'] = (
+                state.get('baseline_energy', 0.) + float(forward['energy']))
+
         matrices = {name: np.asarray(forward[name]) for name in ('occupied', 'virtual')}
-        # Reuse the selected orbitals and retain their physical response.
         prepared_lis = {}
-        fragment_static = _select_current_fragment(state, static, index, group, frame, forward,
+        fragment_static = _select_current_fragment(
+            state, static, index, group, frame, forward,
             prepared_lis=prepared_lis, with_grad=with_grad)
         _clear_jax_caches('before_correction', matrices, frame_coeff, frag=index+1)
 
@@ -797,8 +885,8 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
         if with_grad:
             direct_bars, lis_bar = correction_bars[:4], correction_bars[4]
             if lis_bar is not None:
-                # Apply the retained LIS tape once, including W, overlap,
-                # targets and domain orbitals.
+                # Add the orbital response to the explicit dependence on
+                # the mean field, common data, density blocks and ED frame.
                 with resource_profile.section('dlno.lis.pullback', frag=index+1):
                     lis_bars = prepared_lis['pullback'](lis_bar)
                     direct_bars = jax.tree.map(lambda a, b: a + b, direct_bars, lis_bars)
@@ -809,34 +897,42 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
             prepared_lis.clear()
             frame_bars = tuple(left + right for left, right in zip(frame_bars, coeff_bars))
             jax.block_until_ready((mf_bar, common_bar, matrix_bars, frame_bars))
-            # The direct host response holds the shared frame fixed. Apply its
-            # accumulated frame contribution once through preparation below.
+
+            # Defer the shared frame derivative until all fragments are done.
             direct_norm = _bar_norm(mf_bar, common_bar)
             scf_response._add_bars(state, mf_bar, common_bar)
-            # These bars have been accumulated into state/frame_bars. Release
-            # their separate trees and completed CC response executables before
-            # the native W reverse allocates domain-sized factor buffers.
+
+            # Free the CC derivatives before allocating the ED factor derivatives.
             del correction_bars, mf_bar, common_bar, coeff_bars
             _clear_jax_caches('before_matrix_pullback', state['mf_bar'],
                               state['common_bar'], frame_bars, matrix_bars,
                               frag=index+1)
             if orbital_batch is not None:
-                # Only W cotangents remain here. CC/LIS tapes and direct RI
-                # coefficient responses have already been consumed above.
-                orbital_bars.append({name: numpy.asarray(value) for name, value in matrix_bars.items()})
+                # All W blocks in the batch share one density pullback.
+                orbital_bars.append({
+                    name: numpy.asarray(value) for name, value in matrix_bars.items()
+                })
                 del matrix_bars
             else:
                 with resource_profile.section('dlno.cc.matrix_pullback', frag=index+1):
+                    # A global baseline supplies its own MP2 derivative.
+                    # In both modes the LIS depends on the density blocks.
                     selection_bars = []
                     if sequential:
+                        # The virtual block depends on the selected occupied
+                        # rotation. Feed its occupied-block derivative back
+                        # to the density solver. Accumulate the common-data
+                        # and occupied-frame derivatives separately.
                         def rotation_pullback(bar):
                             block_bar, common_bar, coeff_bar = rotation_tape(np.asarray(bar))
                             jax.block_until_ready((block_bar, common_bar, coeff_bar))
                             selection_bars.append((common_bar, coeff_bar))
                             return numpy.asarray(block_bar)
+
                         bars = lis_densities.pullback_sequential_matrices(
                             host, forward, energy_bar=float(domain_baseline),
-                            occupied_bar=matrix_bars['occupied'], virtual_bar=matrix_bars['virtual'],
+                            occupied_bar=matrix_bars['occupied'],
+                            virtual_bar=matrix_bars['virtual'],
                             rotation_pullback=rotation_pullback)
                         common_bar, coeff_bar = selection_bars.pop()
                         state['common_bar'] = jax.tree.map(
@@ -845,40 +941,46 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
                         del rotation_tape, rotation_pullback, common_bar, coeff_bar
                     else:
                         bars = lis_densities.pullback_matrices(
-                            host, forward, energy_bar=float(domain_baseline), occupied_bar=matrix_bars['occupied'],
+                            host, forward, energy_bar=float(domain_baseline),
+                            occupied_bar=matrix_bars['occupied'],
                             virtual_bar=matrix_bars['virtual'])
                 validate_input_cotangents(bars, inputs)
                 if input_bars is None:
-                    # Native outputs are owned and writable, including the empty
-                    # fast path. Adopt them without duplicating the domain-sized
-                    # B bar. Diagnostic wrappers may return read-only snapshots.
-                    input_bars = {name: value if value.flags.writeable else value.copy()
-                                  for name, value in bars.items()}
+                    # Reuse the first writable B derivative as the accumulator.
+                    # Diagnostic wrappers can supply read-only arrays.
+                    input_bars = {
+                        name: value if value.flags.writeable else value.copy()
+                        for name, value in bars.items()
+                    }
                 else:
                     for name in inputs:
                         input_bars[name] += bars[name]
                 del matrix_bars, bars
         else:
             direct_norm = None
+
         state['energy'] = state['energy'] + energy
         jax.block_until_ready((state['energy'], state['mf_bar'], state['common_bar']))
-        records.append(_fragment_components(index, fragment_static, forward, auxiliary,
-                                            direct_norm, ccsd_t))
+        records.append(_fragment_components(
+            index, fragment_static, forward, auxiliary, direct_norm, ccsd_t))
         del forward, matrices, energy, auxiliary, fragment_static
         del prepared_lis
         release_consumed_inputs(forward_only=not with_grad)
         gc.collect()
+
     if orbital_batch is not None and with_grad:
         with resource_profile.section('dlno.cc.orbital_matrix_pullback'):
             input_bars = lis_densities.pullback_orbital_matrices(
                 host, orbital_batch, orbital_bars,
-                **({'energy_bar': 0.} if getattr(static, 'baseline_kind', 'domain') == 'global' else {}))
+                **({'energy_bar': 0.}
+                   if getattr(static, 'baseline_kind', 'domain') == 'global' else {}))
         orbital_bars.clear()
     del orbital_batch
+
     if input_bars is not None:
         with resource_profile.section('dlno.cc.input_pullback'):
-            # AD adds the coefficient bars from DF/Fock construction to the
-            # explicit LIS bars before traversing the frame producer once.
+            # The ED coefficients affect both the DF/Fock inputs and the LIS.
+            # Combine both paths before differentiating the ED orbitals.
             combined_pullback = lambda bars: prepare_pullback((bars, frame_bars))
             scf_response._add_bars(
                 state, *apply_input_pullback(combined_pullback, inputs, input_bars))
@@ -888,8 +990,10 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
     return records
 
 
+# MP2 baseline and serial or distributed execution
+
 def _run_weak(state, static, *, with_grad, pairs=None):
-    """Complete separately owned baseline weak terms once."""
+    """Accumulate the weak pairs assigned to this process once."""
     if getattr(static, 'baseline_kind', 'domain') == 'global':
         return
     pairs = state['weak_pairs'] if pairs is None else pairs
@@ -907,7 +1011,11 @@ def _run_weak(state, static, *, with_grad, pairs=None):
 
 
 def _run_baseline(state, static, baseline, *, with_grad):
-    """The independent baseline stage, committed once before local groups."""
+    """Evaluate the part of the baseline that is independent of local groups.
+
+    This is the entire MP2 energy in global mode. For a domain baseline,
+    each group supplies its strong terms during LIS density construction.
+    """
     if getattr(static, 'baseline_kind', 'domain') == 'global':
         # Screening fixed the pair graph. Its cached energy and response
         # are excluded from the global-baseline functional.
@@ -922,6 +1030,7 @@ def _run_serial(state, static, baseline, matrix, *, with_grad, include_hf,
                 merge_identical, verbose_imp, ccsd_t, return_components,
                 triples_controls=None, checkpoint_dir=None, resume=False,
                 vvvv_direct=False, lis_aux_svd_tol=None):
+    """Checkpoint the independent baseline and each completed domain group."""
     from ._ccsd_checkpoint import open_checkpoint, restore_progress, save_progress
     groups = build_domain_groups(static.mp2_static, merge_identical=merge_identical)
     options = dict(with_grad=with_grad, include_hf=include_hf, ccsd_t=ccsd_t,
@@ -934,6 +1043,7 @@ def _run_serial(state, static, baseline, matrix, *, with_grad, include_hf,
     checkpoint = open_checkpoint(state, static, groups, checkpoint_dir=checkpoint_dir,
                                  resume=resume, options=options)
     try:
+        # The saved weak_done flag also covers a completed global baseline.
         start, weak_done, records = restore_progress(checkpoint, state, with_grad=with_grad)
         if weak_done:
             state.pop('_prepared_weak', None)
@@ -963,10 +1073,12 @@ def _run_serial(state, static, baseline, matrix, *, with_grad, include_hf,
 
 
 def _finish(state, static, records, *, with_grad, include_hf, return_components):
-    components = CCSDComponents(state.get('baseline_energy', 0.), state.get('weak_energy', 0.),
-                                tuple(sorted(records, key=lambda item: item.fragment_index)),
-                                static.lis_static.matrix_kind, baseline_standard_error=0.,
-                                baseline_kind=getattr(static, 'baseline_kind', 'domain'))
+    components = CCSDComponents(
+        state.get('baseline_energy', 0.), state.get('weak_energy', 0.),
+        tuple(sorted(records, key=lambda item: item.fragment_index)),
+        static.lis_static.matrix_kind, baseline_standard_error=0.,
+        baseline_kind=getattr(static, 'baseline_kind', 'domain'),
+    )
     result = scf_response._finish(state, with_grad=with_grad, include_hf=include_hf)
     if not with_grad and include_hf:
         result = result + state['mf'].e_tot
@@ -982,9 +1094,11 @@ def _run(initializer, worker_initializer, comm, *, checkpoint_dir, resume,
 
         def check_options():
             if checkpoint_dir is not None or resume:
-                raise NotImplementedError('CC progress checkpoints currently require serial execution')
+                raise NotImplementedError(
+                    'CC progress checkpoints currently require serial execution')
 
-        domain_mp2._root_call(comm, comm.Get_rank(), check_options, 'CC checkpoint option validation')
+        domain_mp2._root_call(
+            comm, comm.Get_rank(), check_options, 'CC checkpoint option validation')
         return _run_cc_mpi(initializer, worker_initializer, comm,
                            parallel_scf_jk=parallel_scf_jk,
                            scf_worker_initializer=scf_worker_initializer, **options)
@@ -998,57 +1112,53 @@ def _run(initializer, worker_initializer, comm, *, checkpoint_dir, resume,
                        checkpoint_dir=checkpoint_dir, resume=resume, **options)
 
 
+# Public energy and gradient drivers
+
 @memory_calculation
 def kernel(mf, static=None, *, baseline_controls=None, matrix_controls=None, mp2_grid=None,
            ccsd_t=False, triples_controls=None, verbose_imp=0, include_hf=False,
-           return_components=False,
-           merge_identical=True, comm=None,
+           return_components=False, merge_identical=True, comm=None,
            checkpoint_dir=None, resume=False, parallel_scf_jk=True, vvvv_direct=False,
            cc_solver='deterministic', correlation_auxbasis=None,
            lis_aux_svd_tol=None, mp2_aux_svd_tol=1e-3):
-    """Return correlation energy, or total energy with ``include_hf=True``.
+    """Return the DLNO-CCSD correlation energy in hartree.
 
-    Selections with ``baseline_kind='global'`` use full-active-space MP2 plus
-    local CCSD(T)-MP2 corrections, without weak-pair completion. Global MP2 is
-    controlled by ``baseline_controls`` and uses the saved Laplace grid.
-    Global MP2 factors are not compressed by ``mp2_aux_svd_tol``. V matrices are
-    deterministic, require this baseline, and have no MP2 energy contribution.
+    Supply a converged mean field ``mf`` and the ``static`` selections from
+    :func:`build_static_selections`. Set ``ccsd_t=True`` to add (T) and
+    ``include_hf=True`` for the total energy. With ``return_components=True``
+    the result is ``(energy, CCSDComponents)``. The components always describe
+    the correlation energy. Use :func:`value_and_grad` for derivatives.
 
-    ``correlation_auxbasis`` selects the fit for MP2, LIS matrices and CC.
-    HF and Fock terms retain the SCF fit. Use the same correlation basis
-    for selection and execution.
-    ``lis_aux_svd_tol`` compresses only LIS auxiliary factors with the strict
-    squared-singular-value cutoff ``s**2 > tol``. It defaults to ``None``
-    (disabled). A positive threshold enables it and zero disables it.
-    ``mp2_aux_svd_tol=1e-3`` independently compresses ED OV factors before
-    MP2 and D/W/V selection. Set it to ``None`` or zero to disable compression.
-    LIS NAF uses the original auxiliary basis independently of the ED NAF
-    basis. Each fragment reports its LIS compression diagnostics in
-    ``auxiliary_compression``.
+    The saved selections determine the MP2 baseline and the LIS matrices.
+    Use the same ``baseline_controls``, ``matrix_controls`` and
+    ``correlation_auxbasis`` as for selection. The reference and Fock matrix
+    retain the SCF fit. An explicit ``mp2_grid=(roots, weights)`` must match
+    the saved grid. Each fragment uses its own (T) quadrature.
 
-    ``return_components=True`` returns ``(energy, CCSDComponents)``. With W,
-    the strong-domain MP2 energy is read directly from the matrix traces.
-    With D, the provider computes MP2 from amplitudes and bare integrals.
-    Both combine energy and LIS derivatives in the same delayed reverse.
-    ``mp2_grid=(roots, weights)`` supplies MP2/density quadrature and must match
-    selection. ``None`` reuses the grid saved in the selections. The separately fitted
-    (T) grids come from the saved selections. The domain MP2 baseline includes
-    weak completion. The global baseline already covers all active pairs.
-    With ``ccsd_t=True``, the symmetric half-Laplace triples solver shares
-    one connected numerator and its adjoint per quadrature point. Its
-    ``triples_controls`` accept ``workspace_gib`` to bound the work buffers.
-    Every physical fragment contributes a correction to the selected MP2 baseline.
-    Deterministic fragment RCCSD uses the in-memory PySCF/NumPy CPU path by
-    default. Set ``pyscfad_dfccsd_native=False`` for the JAX reference path.
-    ``vvvv_direct=False`` (default) caches the virtual ladder when it fits
-    within 60% of remaining total memory, for both backends. ``True`` skips
-    that cache and contracts resident DF factors in blocks. Native caches
-    use PySCF's packed layout and live only for each host solve.
-    Multi-rank calls distribute complete correlation groups and their
-    fragment-local LIS selections. Shared preparation uses distributed DF J/K by default.
-    Supply a matching MF skeleton on each rank after completing SCF.
-    ``parallel_scf_jk=True`` also distributes common-preparation DF J/K work. Serial and
-    single-rank calls keep their existing behavior.
+    Density fitting (DF) uses independent auxiliary compression in the ED
+    and the LIS. For either threshold, ``None`` or zero disables compression.
+
+    * ``mp2_aux_svd_tol=1e-3`` compresses occupied-virtual DF factors for
+      domain MP2 and D/W/V selection. Global MP2 uses uncompressed factors.
+    * ``lis_aux_svd_tol=None`` leaves LIS factors uncompressed by default.
+      A positive cutoff retains singular values with ``s**2 > tol``.
+      Each fragment reports the result in ``auxiliary_compression``.
+
+    The default RCCSD solver runs on the CPU. Set ``pyscfad_dfccsd_native=False``
+    for the JAX reference implementation. Both paths cache the virtual ladder
+    if it fits in 60% of the remaining memory. With ``vvvv_direct=True``
+    they instead contract resident DF factors in blocks. The native path
+    stores the cache in PySCF's packed layout for the duration of each solve.
+
+    The symmetric half-Laplace (T) solver shares the connected numerator
+    and its adjoint at each grid point. Set ``workspace_gib`` in
+    ``triples_controls`` to limit triples work buffers.
+
+    For a serial restart, set ``checkpoint_dir`` on the initial run and add
+    ``resume=True`` on continuation. The driver can restore ``static`` if omitted.
+    With multiple MPI ranks, provide a matching mean-field object on every
+    rank. Each rank owns complete domain groups and their LIS selections.
+    ``parallel_scf_jk=True`` also distributes the shared DF J/K build.
     """
     if resume and (comm is None or comm.Get_size() == 1):
         from ._ccsd_checkpoint import prepare_resume
@@ -1102,35 +1212,38 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
                    parallel_scf_jk=True, vvvv_direct=False,
                    cc_solver='deterministic', correlation_auxbasis=None,
                    lis_aux_svd_tol=None, mp2_aux_svd_tol=1e-3):
-    """Return ``(energy, mol_bar)`` with the nuclear gradient in ``mol_bar.coords``.
+    """Return ``(energy, mol_bar)`` with the gradient in ``mol_bar.coords``.
 
-    ``mp2_aux_svd_tol=1e-3`` includes the fixed-rank ED NAF subspace response.
-    MP2/W cotangents are accumulated before this response and the single ED VJP.
-    ``correlation_auxbasis`` follows :func:`kernel`. ``build_static`` inherits
-    it on its detached reference. The live SCF DF object remains unchanged.
-    ``lis_aux_svd_tol`` defaults to ``None`` (disabled) and follows :func:`kernel`,
-    including the response of the retained auxiliary subspace at its fixed rank.
-    Pass ``None`` or zero to disable compression.
-    Include HF once with ``include_hf=True``. Append ``CCSDComponents`` with
-    ``return_components=True``. A force is the negated coordinate gradient.
-    ``build_static(mf)`` may select ranks once on the detached SCF reference.
-    Common-data and implicit SCF response are accumulated once.
-    ``triples_controls`` has the same meaning as in :func:`kernel`.
-    ``vvvv_direct`` has the memory/performance semantics of :func:`kernel`.
-    Multi-rank calls distribute complete correlation groups, including
-    fragment-local LIS selection. The default ``parallel_scf_jk=True``
-    also distributes DF J/K work in SCF, common
-    preparation and their coordinate pullbacks. Worker ``build_mf`` must accept
-    ``mo_coeff_init``, ``mo_energy_init``, ``mo_occ_init`` and ``e_tot_init``,
-    adopt these values and skip SCF. An attached out-of-core CDERI source
-    must be available on every rank. ``parallel_scf_jk=False`` retains
-    root-only SCF and shared response. All root-owned calls use the same
-    DF geometry fusion, response caching, opt-in resident DF buffer and
-    BLAS-controller scopes as the MP2 driver. The complete SCF pullback
-    must reach its DF producer. See
-    README_SERIAL_DF_SCF.md for activation and prebuilt-factor ownership.
-    The gradient includes the domain, LIS and physical fragment projector
-    responses at fixed discrete selections.
+    Energies are in hartree and coordinate gradients in hartree/bohr.
+    Forces have the opposite sign. Set ``include_hf=True`` to include the
+    reference energy and gradient. With ``return_components=True`` the result
+    is ``(energy, mol_bar, CCSDComponents)``.
+
+    Build ``mol`` with only nuclear coordinates traced. ``build_mf(mol)``
+    must return a converged mean field. Pass either saved ``static`` selections
+    or a ``build_static(mf)`` callback. The callback receives a detached copy
+    of the SCF reference and inherits ``correlation_auxbasis``. The original
+    SCF density fit stays unchanged. A serial restart can load saved
+    selections when both arguments are omitted.
+
+    As in :func:`kernel`, set ``ccsd_t=True`` to include triples. The solver,
+    grid, basis and memory controls have the same meanings in both drivers.
+    Gradients include the domain, LIS and fragment projector responses
+    at fixed selection ranks. If auxiliary compression is active, its
+    retained subspace also responds at fixed rank. The MP2 and density
+    derivatives share one ED pullback. All fragments contribute to one
+    final common-data and implicit SCF response.
+
+    With multiple MPI ranks, each worker's ``build_mf`` must accept
+    ``mo_coeff_init``, ``mo_energy_init``, ``mo_occ_init`` and ``e_tot_init``.
+    It must adopt these values without running SCF again. Any out-of-core
+    three-center integral file must be accessible on every rank.
+    ``parallel_scf_jk=True`` distributes DF J/K work during SCF, common
+    preparation and their coordinate pullbacks. Set it to ``False`` to
+    keep SCF and the shared response on the root rank.
+
+    The SCF pullback must reach the original DF integral calculation.
+    See ``README_SERIAL_DF_SCF.md`` for the use of prebuilt factors.
     """
     if resume and (comm is None or comm.Get_size() == 1):
         from ._ccsd_checkpoint import prepare_resume
@@ -1155,10 +1268,10 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
         scf_data = getattr(scf_pullback, 'scf_data', None)
         scf_data_pullback = prepared_domain = None
         if build_static is not None:
-            selected, scf_data, scf_data_pullback, prepared_domain = domain_mp2._select_domain_reference(
-                mf, build_static, reuse_weak=not resume,
-                scf_data=scf_data,
-                **basis_kwargs(correlation_auxbasis))
+            (selected, scf_data, scf_data_pullback,
+             prepared_domain) = domain_mp2._select_domain_reference(
+                 mf, build_static, reuse_weak=not resume, scf_data=scf_data,
+                 **basis_kwargs(correlation_auxbasis))
         if resume and checkpoint_dir is not None:
             from ._ccsd_checkpoint import resume_selections
             selected = resume_selections(checkpoint_dir, selected)

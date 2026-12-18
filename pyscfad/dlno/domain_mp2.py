@@ -1,10 +1,13 @@
 # Copyright 2026 The PySCFAD Authors
 # Licensed under the Apache License, Version 2.0 (see LICENSE).
-"""Fragment DLNO-MP2 energies and molecular gradients.
+"""Domain MP2 correlation energies and nuclear gradients.
 
-Discrete domains, ranks, partner sets and Laplace grid are fixed. Nuclear
-coordinate gradients require coordinate-only molecule leaves and a
-positive-definite local auxiliary fitting metric.
+Each occupied Boys target contributes an energy in its extended domain
+(ED). Weak pairs supply the missing directed contributions. Density
+fitting (DF) uses the same local orbitals as the Fock blocks.
+
+The gradient holds domains, ranks and the Laplace grid fixed and applies
+the common orbital and SCF pullbacks once after summing all terms.
 """
 
 from contextlib import contextmanager
@@ -20,7 +23,9 @@ from pyscfad.ops import stop_trace
 from pyscfad.lib._compilation_cache import configure_compilation_cache
 from pyscfad.tools import resource_profile
 from . import scf_response
-from ._memory import check_domain_memory, memory_calculation, release_memory as _release_memory
+from ._memory import (
+    check_domain_memory, memory_calculation, release_memory as _release_memory,
+)
 from ._selection import (
     DomainSelections, _validate_boys_target_groups as validate_boys_target_groups,
     build_domain_groups,
@@ -33,7 +38,9 @@ from .domain_orbitals import (
     build_boys_ed_frame, build_scf_data, rebuild_domain_data, resolve_group,
     select_boys_ed_frame,
 )
-from .domains import SelectionResponse, _extract_active_indices, build_domain_selections, lookup
+from .domains import (
+    SelectionResponse, _extract_active_indices, build_domain_selections, lookup,
+)
 from .local_df import (
     apply_selected_pullback, basis_kwargs, can_reuse_scf_df,
     compress_ov, configure_cache, normalize_tolerance, prepare_inputs,
@@ -62,9 +69,11 @@ def _root_call(comm, rank, function, phase):
 
 
 def _validate_static(static):
+    """Check that each target appears once and its directed partners match the mask."""
     if not isinstance(static, DomainSelections):
         raise TypeError("static must be DomainSelections")
-    if vars(static).get('domain_convention') != 'individual-partners-pair4-pcd-aux-pao-norm2-v3':
+    if (vars(static).get('domain_convention')
+            != 'individual-partners-pair4-pcd-aux-pao-norm2-v3'):
         raise ValueError('incompatible domain convention; rebuild domain selections')
     if static.frozen is None:
         raise ValueError("DLNO requires an explicit frozen-space setting")
@@ -81,11 +90,13 @@ def _validate_static(static):
             raise ValueError("fragment target does not match the singleton partition")
         partners = numpy.asarray(fragment.strong_fragments)
         if (partners.ndim != 1 or partners.dtype.kind not in "iu"
-                or not numpy.array_equal(numpy.sort(partners), numpy.flatnonzero(mask[index]))):
+                or not numpy.array_equal(numpy.sort(partners),
+                                         numpy.flatnonzero(mask[index]))):
             raise ValueError("strong partner selections disagree with strong_mask")
 
 
 def _validate_reference(mf, static, *, correlation_auxbasis=None):
+    """Check the fitting basis, active orbital indices and integral-direct DF support."""
     validate_selection_basis(mf, static, correlation_auxbasis)
     active = _active_indices(mf, static.frozen)
     for name, expected in zip(
@@ -106,9 +117,13 @@ def _validate_reference(mf, static, *, correlation_auxbasis=None):
 def _select_domain_reference(mf, build_static, *, reuse_weak=True,
                              correlation_auxbasis=None,
                              scf_data=None, scf_data_pullback=None):
-    """Share live S/F with a callback through its detached numerical reference."""
+    """Run discrete selection on a detached copy of the converged reference.
+
+    The callback reads the AO overlap and Fock matrices as NumPy arrays.
+    Keep the original arrays and their pullback for the continuous response.
+    """
     if scf_data is None:
-        # Standalone/prebuilt references have no jointly owned SCF output tape.
+        # A prebuilt reference needs a separate overlap and Fock pullback.
         with resource_profile.section('dlno.domain.scf_data_prepare'):
             scf_data, scf_data_pullback = jax.vjp(build_scf_data, mf)
             jax.block_until_ready(scf_data)
@@ -117,8 +132,6 @@ def _select_domain_reference(mf, build_static, *, reuse_weak=True,
     prepared = SelectionResponse(mf, scf_data, scf_data_pullback) if reuse_weak else None
 
     def select(reference):
-        # Only the detached copy carries this selection-time cache. In
-        # particular, it must never become metadata on the live SCF pytree.
         reference._dlno_scf_data = host_data
         reference._dlno_selection_response = prepared
         reference._dlno_correlation_auxbasis = correlation_auxbasis
@@ -136,6 +149,7 @@ def _select_domain_reference(mf, build_static, *, reuse_weak=True,
 
 def _build_common_with_pullback(mf, static, scf_data, scf_data_pullback, *,
                                 stationary_boys=False, boys_reference_coeff=None):
+    """Build the shared orbitals and their pullback to the SCF outputs."""
     options = dict(stationary_boys=True) if stationary_boys else {}
     if boys_reference_coeff is not None:
         options['boys_reference_coeff'] = boys_reference_coeff
@@ -143,7 +157,7 @@ def _build_common_with_pullback(mf, static, scf_data, scf_data_pullback, *,
         lambda current, data: rebuild_domain_data(current, static, scf_data=data, **options),
         mf, scf_data)
     if scf_data_pullback is None:
-        # Independent output seeds rejoin the single SCF tape in scf_response._finish.
+        # The joint SCF pullback takes separate seeds for mf and (overlap, Fock).
         return common, construction_pullback
 
     def common_pullback(common_bar):
@@ -155,7 +169,7 @@ def _build_common_with_pullback(mf, static, scf_data, scf_data_pullback, *,
 
 
 def _weak_energy_and_grad(state, static, pairs):
-    """Consume a selection-time contribution, or evaluate saved-static inputs."""
+    """Reuse the screening response once if it covers the requested pairs."""
     pairs = tuple(pairs)
     pending = state.pop('_prepared_weak', None)
     if pending is not None and pairs == pending[0]:
@@ -164,7 +178,7 @@ def _weak_energy_and_grad(state, static, pairs):
 
 
 def _weak_energy(state, static, pairs):
-    """Use the same-reference screening result, or rebuild the weak endpoints."""
+    """Reuse the screening energy only if the requested pair list matches."""
     pending = state.get('_prepared_weak_energy')
     if pending is not None and tuple(pairs) == pending[0]:
         return pending[1]
@@ -175,6 +189,11 @@ def _initialize(mf, static, controls, *, with_grad, scf_pullback=None,
                 scf_data=None, scf_data_pullback=None, prepared_domain=None,
                 correlation_auxbasis=None, stationary_boys=False, boys_reference_coeff=None,
                 mp2_aux_svd_tol=1e-3):
+    """Initialize the shared orbital data and accumulators.
+
+    ``mf_bar`` collects the direct mean-field derivatives. ``common_bar``
+    collects the derivatives through the shared orbital data.
+    """
     mp2_aux_svd_tol = normalize_tolerance(mp2_aux_svd_tol, name='mp2_aux_svd_tol')
     _validate_static(static)
     controls = normalize_mp2_controls(controls, static=static)
@@ -214,19 +233,33 @@ def _initialize(mf, static, controls, *, with_grad, scf_pullback=None,
                 common, pending_energy = adopted
             common_pullback = mf_bar = common_bar = None
         jax.block_until_ready(common)
-    return {"mf": mf, "correlation_auxbasis": correlation_auxbasis, "static": static,
-            "mp2_aux_svd_tol": mp2_aux_svd_tol,
-            "common": common, "common_pullback": common_pullback,
-            "scf_pullback": scf_pullback, "mf_bar": mf_bar, "common_bar": common_bar,
-            "energy": np.zeros((), dtype=common.s1e.dtype),
-            "weak_pairs": tuple(weak_pair_indices(static)), "_prepared_weak": pending,
-            "_prepared_weak_energy": pending_energy}
+    return {
+        "mf": mf,
+        "correlation_auxbasis": correlation_auxbasis,
+        "static": static,
+        "mp2_aux_svd_tol": mp2_aux_svd_tol,
+        "common": common,
+        "common_pullback": common_pullback,
+        "scf_pullback": scf_pullback,
+        "mf_bar": mf_bar,
+        "common_bar": common_bar,
+        "energy": np.zeros((), dtype=common.s1e.dtype),
+        "weak_pairs": tuple(weak_pair_indices(static)),
+        "_prepared_weak": pending,
+        "_prepared_weak_energy": pending_energy,
+    }
 
+
+# Extended-domain orbitals and density-fitted integrals
 
 def _prepare(state, static, group, controls, with_grad, *, return_frame=False):
-    """Compress the ED OV factor once; merge its response before the ED VJP."""
-    prepared = _prepare_uncompressed(state, static, group, controls, with_grad,
-                                     return_frame=return_frame)
+    """Build one group's Fock blocks and fitted factors ``B[P,i,a]``.
+
+    For compressed factors, map the derivative back to the full auxiliary
+    basis before applying the ED pullback.
+    """
+    prepared = _prepare_uncompressed(
+        state, static, group, controls, with_grad, return_frame=return_frame)
     tolerance = state.get('mp2_aux_svd_tol')
     if not tolerance:
         return prepared
@@ -254,21 +287,23 @@ def _check_preparation(state, static, index, controls, with_grad, *, shared_fact
     check_domain_memory(
         state['mf'], static, index, with_grad=with_grad, shared_factor=shared_factor,
         virtual_block_size=controls.get('virtual_block_size', 16),
-        target_batch_size=controls.get('target_batch_size', 1), threads=controls.get('threads'),
+        target_batch_size=controls.get('target_batch_size', 1),
+        threads=controls.get('threads'),
         **basis_kwargs(state.get('correlation_auxbasis')))
 
 
 def _prepare_uncompressed(state, static, group, controls, with_grad, *, return_frame=False):
-    """Prepare a domain, optionally exposing its frame and combined VJP.
+    """Return the solver inputs, host arrays and optional ED pullback.
 
-    The optional fourth return value is the frame. Its occupied/virtual
-    coefficients are also outputs of the saved VJP, whose seed then has shape
-    ``(input_bars, (occupied_bar, virtual_bar))``. Static frame metadata never
-    enters the differentiable output tree.
+    For local interacting space (LIS) selection, ``return_frame=True`` appends
+    the ED frame. Its pullback accepts ``(input_bars, (co_bar, cv_bar))`` for
+    the solver inputs and both orbital coefficient matrices. AO indices,
+    ranks and pivot columns stay fixed.
     """
     if not return_frame:
         return _prepare_host_domain(state, static, group, controls, with_grad)
-    if static.fragments[group.representative_index].strong_virtual is None and static.ed_selection_pending:
+    if (static.fragments[group.representative_index].strong_virtual is None
+            and static.ed_selection_pending):
         return _prepare_planned_domain(state, static, group, controls, with_grad)
     _check_preparation(state, static, group.representative_index, controls, with_grad)
 
@@ -291,9 +326,10 @@ def _prepare_uncompressed(state, static, group, controls, with_grad, *, return_f
 
 
 def _prepare_host_domain(state, static, group, controls, with_grad):
-    """Share one fitted B between scalar MP2 and the saved integral reverse."""
+    """Share the fitted factors between scalar MP2 and the integral pullback."""
     index = group.representative_index
-    pending = (static.fragments[index].strong_virtual is None and static.ed_selection_pending)
+    pending = (static.fragments[index].strong_virtual is None
+               and static.ed_selection_pending)
 
     def select(common):
         if pending:
@@ -332,12 +368,13 @@ def _prepare_host_domain(state, static, group, controls, with_grad):
 
 
 def _prepare_planned_domain(state, static, group, controls, with_grad):
-    """Select one ED, check its actual size, then project without frame replay."""
+    """Select the ED frame once and check its size before projecting integrals."""
     index = group.representative_index
 
     def select(common):
         frame, labels = select_boys_ed_frame(common, static, index)
         return (frame.occupied_coeff, frame.virtual_coeff), (frame, labels)
+
     with resource_profile.section('dlno.domain.select_ed', group=index):
         if with_grad:
             coefficients, frame_pullback, (frame, labels) = jax.vjp(
@@ -356,32 +393,49 @@ def _prepare_planned_domain(state, static, group, controls, with_grad):
             mf, common.fock[numpy.ix_(ao, ao)], co, cv, atoms,
             aux_atoms=labels.pao_center_atoms, group=index,
             **basis_kwargs(state.get('correlation_auxbasis')))
+
     with warnings.catch_warnings():
         warnings.filterwarnings('error', message='integral-direct local Lov is unavailable.*',
                                 category=RuntimeWarning)
         if with_grad:
-            inputs, input_pullback = jax.vjp(project, state['mf'], state['common'], *coefficients)
+            inputs, input_pullback = jax.vjp(
+                project, state['mf'], state['common'], *coefficients)
+
             def pullback(seed):
                 packet_bar, extra = seed
                 mf_bar, common_bar, co_bar, cv_bar = input_pullback(packet_bar)
+                # LIS selection also depends directly on both coefficient matrices.
                 if extra is not None:
                     co_bar, cv_bar = co_bar + extra[0], cv_bar + extra[1]
                 frame_bar, = frame_pullback((co_bar, cv_bar))
-                return mf_bar, jax.tree_util.tree_map(scf_response.add_cotangent, common_bar, frame_bar)
+                return mf_bar, jax.tree_util.tree_map(
+                    scf_response.add_cotangent, common_bar, frame_bar)
+
         else:
             inputs, pullback = project(state['mf'], state['common'], *coefficients), None
     jax.block_until_ready(inputs)
     return inputs, host_inputs(inputs), pullback, frame
 
 
+# MP2 energies and integral response
+
 def solve(inputs, metadata, controls, *, with_grad=True, aux_offsets=None):
-    """Solve one fragment locally; the driver distributes complete groups."""
+    """Sum the MP2 contributions of selected occupied orbitals in one frame.
+
+    ``foo[i,j]`` and ``fvv[a,b]`` are the real symmetric Fock blocks.
+    ``B[P,i,a]`` has auxiliary, occupied and virtual axes, in that order.
+    ``metadata['target_indices']`` lists local occupied positions.
+
+    For ``with_grad=True``, ``result['cotangents']`` holds the derivatives
+    of the summed energy in the same three array layouts.
+    """
     if not isinstance(metadata, dict) or not isinstance(controls, dict):
         raise ValueError("metadata and controls must be dictionaries")
     validate_scalar_controls(controls)
     arrays = host_inputs(inputs, native_factors=True)
     from . import _native_mp2
 
+    # Historical replay IDs do not affect the deterministic energy or gradient.
     seed = _stream_seed(controls.get('global_seed', 0), metadata.get('fragment_id', 0))
     result = _native_mp2.solve_selected(
         *(arrays[key] for key in ARRAY_NAMES), tuple(metadata['target_indices']),
@@ -394,7 +448,7 @@ def solve(inputs, metadata, controls, *, with_grad=True, aux_offsets=None):
 
 
 def accumulate_global_mp2(state, static, controls, *, with_grad):
-    """Evaluate the full active-space baseline without domain or NAF truncation."""
+    """Add the full active-space MP2 baseline for CC without auxiliary truncation."""
     domains = static.mp2_static
     mf, common = state['mf'], state['common']
 
@@ -411,9 +465,11 @@ def accumulate_global_mp2(state, static, controls, *, with_grad):
         inputs, input_pullback = project_host_inputs(
             mf, *values, atoms, aux_atoms=atoms, with_grad=with_grad,
             correlation_auxbasis=state.get('correlation_auxbasis'))
-        result = solve(inputs,
+        result = solve(
+            inputs,
             dict(fragment_id=0, target_indices=tuple(range(len(domains.active_occ_indices)))),
-            controls, with_grad=with_grad)
+            controls, with_grad=with_grad,
+        )
         if with_grad:
             mf_bar, fock_bar, co_bar, cv_bar = input_pullback(result['cotangents'])
             orbital_mf_bar, common_bar = orbital_pullback((fock_bar, co_bar, cv_bar))
@@ -426,7 +482,7 @@ def accumulate_global_mp2(state, static, controls, *, with_grad):
 
 @contextmanager
 def _mp2_df_scope(state, atoms=None, aux_atoms=None, *, with_grad=True):
-    """Retain the metric; default to resident H only for domain pullbacks."""
+    """Hold the local DF metric and optional half-transformed factors."""
     from pyscfad.lno import _df_shared
     mf = state['mf']
     if not hasattr(mf, 'mol'):
@@ -449,8 +505,8 @@ def _mp2_df_scope(state, atoms=None, aux_atoms=None, *, with_grad=True):
 def _finish_mp2_df(shared, mf_bar):
     """Consume deferred integral response once, before the final SCF response."""
     if shared is not None:
-        # The coefficient VJP has consumed H. Geometry uses the saved MO
-        # adjoints and coefficient snapshots, so release H before its scratch.
+        # Only the coefficient derivative needs the half-transformed factors.
+        # Free them before allocating the integral derivative workspace.
         if shared.half is not None:
             shared.half.release_consumed()
         with resource_profile.section('dlno.mp2.shared_df_integral_pullback'):
@@ -474,6 +530,8 @@ def _run_serial(initializer, static, controls, *, with_grad, include_hf=False,
         static = state['static']
     controls = normalize_mp2_controls(controls, static=static)
     groups = build_domain_groups(static, merge_identical=merge_identical)
+
+    # Weak-pair weights count the directions missing from the strong domains.
     pairs = state['weak_pairs']
     if pairs:
         with resource_profile.section('dlno.domain.weak'):
@@ -487,6 +545,7 @@ def _run_serial(initializer, static, controls, *, with_grad, include_hf=False,
             jax.block_until_ready((state['energy'], state['mf_bar'], state['common_bar']))
         if not with_grad:
             gc.collect()
+
     for group in groups:
         fragment_id = group.representative_index
         fragment = static.fragments[fragment_id]
@@ -507,6 +566,7 @@ def _run_serial(initializer, static, controls, *, with_grad, include_hf=False,
         del inputs, host, pullback, result
         _release_memory('after_domain', state['energy'], state['mf_bar'], state['common_bar'],
                         fragment_id=fragment_id)
+
     with resource_profile.section('dlno.domain.response'):
         return scf_response._finish(state, with_grad=with_grad, include_hf=include_hf)
 
@@ -519,23 +579,31 @@ def _select_grouping(static, boys_grouping, frozen, lo_kwargs=None, domain_link=
         if static is not None:
             raise ValueError("boys_grouping must come from static when static is supplied")
     elif frozen is not None:
-        raise ValueError("frozen must come from static; automatic selection requires boys_grouping")
+        raise ValueError(
+            "frozen must come from static; automatic selection requires boys_grouping")
     elif lo_kwargs is not None:
-        raise ValueError("localization options must come from static.lo_kwargs; automatic selection requires boys_grouping")
+        raise ValueError(
+            "localization options must come from static.lo_kwargs; "
+            "automatic selection requires boys_grouping")
     elif domain_link:
-        raise ValueError("set domain_link when building selections or pass boys_grouping for automatic selection")
+        raise ValueError(
+            "set domain_link when building selections or pass boys_grouping "
+            "for automatic selection")
     return boys_grouping
 
 
 def _shared_grouping(static, boys_grouping, frozen, comm, lo_kwargs=None, domain_link=False):
     rank = 0 if comm is None else comm.Get_rank()
-    selected = _root_call(comm, rank, lambda: _select_grouping(static, boys_grouping, frozen, lo_kwargs, domain_link),
-                          "grouping selection")
+    selected = _root_call(
+        comm, rank,
+        lambda: _select_grouping(static, boys_grouping, frozen, lo_kwargs, domain_link),
+        "grouping selection",
+    )
     return selected if comm is None else comm.bcast(selected, root=0)
 
 
 def _active_indices(mf, frozen):
-    """Validate a closed-shell reference and return occupied, virtual and excluded indices."""
+    """Return active occupied, active virtual and PAO projection indices."""
     if getattr(mf, "with_df", None) is None:
         raise ValueError("DLNO requires a density-fitted SCF object")
     if not getattr(mf, "converged", False):
@@ -551,11 +619,13 @@ def _active_indices(mf, frozen):
     energies = numpy.asarray(mf.mo_energy)
     if (energies.shape != (coeff.shape[1],) or numpy.iscomplexobj(energies)
             or not numpy.isfinite(energies).all()):
-        raise ValueError("SCF orbital energies must be real, finite and match the coefficient columns")
+        raise ValueError(
+            "SCF orbital energies must be real, finite and match the coefficient columns")
     noccupied, nmo = int(numpy.count_nonzero(occ > 1)), occ.size
     if frozen is None:
         frozen = 0
-    if isinstance(frozen, (int, numpy.integer)) and not isinstance(frozen, (bool, numpy.bool_)):
+    if (isinstance(frozen, (int, numpy.integer))
+            and not isinstance(frozen, (bool, numpy.bool_))):
         if not 0 <= frozen <= noccupied:
             raise ValueError("frozen integer must lie between zero and occupied count")
         frozen = int(frozen)
@@ -577,36 +647,50 @@ def _empty_reference(mf, frozen, *, with_grad, scf_pullback=None):
     occupied, virtual, _ = _active_indices(mf, frozen)
     if len(occupied) and len(virtual):
         return None
-    return dict(empty=True, mf=mf, scf_pullback=scf_pullback,
-                energy=np.zeros((), dtype=mf.mo_coeff.dtype),
-                mf_bar=scf_response.zero_mf_cotangent(mf, mf.mo_coeff.dtype) if with_grad else None)
+    return dict(
+        empty=True, mf=mf, scf_pullback=scf_pullback,
+        energy=np.zeros((), dtype=mf.mo_coeff.dtype),
+        mf_bar=scf_response.zero_mf_cotangent(mf, mf.mo_coeff.dtype) if with_grad else None,
+    )
 
+
+# Public drivers
 
 @memory_calculation
-def kernel(mf, static=None, *, boys_grouping=None, frozen=None, domain_link=False, controls, comm=None,
-           lo_kwargs=None, merge_identical=True, parallel_scf_jk=True,
-           correlation_auxbasis=None, mp2_aux_svd_tol=1e-3):
-    """Return correlation energy on root.
+def kernel(mf, static=None, *, boys_grouping=None, frozen=None, domain_link=False,
+           controls, comm=None, lo_kwargs=None, merge_identical=True,
+           parallel_scf_jk=True, correlation_auxbasis=None, mp2_aux_svd_tol=1e-3):
+    """Return the domain MP2 correlation energy in hartree on rank zero.
 
-    ``mp2_aux_svd_tol=1e-3`` compresses the ED OV factors before MP2;
-    keep auxiliary eigenvalues strictly greater than this cutoff. ``None``
-    or zero disables it. Weak-pair screening/completion is unchanged.
-    ``correlation_auxbasis`` overrides local correlation fitting only. Its
-    default ``None`` retains the existing SCF fitting configuration/workflow.
-    Domain jobs share identical saved frames by default. ``merge_identical=False``
-    runs each singleton separately for diagnostic comparisons.
-    With a multi-rank domain communicator, each rank supplies a matching MF
-    object; workers may use an unconverged skeleton. Root's canonical state
-    is installed on workers without SCF. Only root needs selections/controls.
-    The default ``parallel_scf_jk=True`` distributes common-preparation DF J/K
-    work for multi-rank domain calls; ``False`` keeps this work on root.
-    SCF preceding this energy-only API is caller-owned.
-    Explicit boys_grouping selects fragments automatically; "system" uses one full-system fragment.
+    Supply a converged, density-fitted closed-shell reference. Pass saved
+    ``static`` selections or set ``boys_grouping`` to select domains from
+    ``mf``. The ``"system"`` grouping puts all active occupied targets in
+    one molecular domain. With saved selections, omit ``frozen``,
+    ``lo_kwargs`` and ``domain_link``.
+
+    Use ``controls={}`` for the saved Laplace grid and default solver
+    settings. Targets with identical ordered ED frames share one solve.
+    Set ``merge_identical=False`` to evaluate each target separately.
+
+    ``correlation_auxbasis`` overrides the local fit while the Fock matrix
+    retains the SCF fitting basis. With ``B`` reshaped to ``(P, ia)``,
+    compression retains eigenvectors of ``B @ B.T`` with eigenvalues
+    strictly above ``mp2_aux_svd_tol`` (default 1e-3). Set the cutoff to
+    zero or ``None`` to disable compression. Weak-pair screening uses
+    the original spaces.
+
+    With MPI, only rank zero needs selections and controls. Workers supply
+    matching mean-field objects and receive the converged orbitals from
+    rank zero. ``parallel_scf_jk=True`` distributes the density-fitted J/K
+    contractions for common orbital preparation. SCF itself precedes this call.
     """
-    boys_grouping = _shared_grouping(static, boys_grouping, frozen, comm, lo_kwargs, domain_link)
+    boys_grouping = _shared_grouping(
+        static, boys_grouping, frozen, comm, lo_kwargs, domain_link)
     rank = 0 if comm is None else comm.Get_rank()
-    controls = _root_call(comm, rank, lambda: normalize_mp2_controls(controls, defer_grid=True),
-                          "control validation")
+    controls = _root_call(
+        comm, rank, lambda: normalize_mp2_controls(controls, defer_grid=True),
+        "control validation",
+    )
 
     def initialize():
         if any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(mf)):
@@ -618,9 +702,11 @@ def kernel(mf, static=None, *, boys_grouping=None, frozen=None, domain_link=Fals
                 return empty
             selected = build_domain_selections(
                 mf, boys_grouping=boys_grouping, frozen=0 if frozen is None else frozen,
-                lo_kwargs=lo_kwargs, domain_link=domain_link, **basis_kwargs(correlation_auxbasis))
-        return _initialize(mf, selected, controls, with_grad=False,
-                           mp2_aux_svd_tol=mp2_aux_svd_tol, **basis_kwargs(correlation_auxbasis))
+                lo_kwargs=lo_kwargs, domain_link=domain_link,
+                **basis_kwargs(correlation_auxbasis))
+        return _initialize(
+            mf, selected, controls, with_grad=False, mp2_aux_svd_tol=mp2_aux_svd_tol,
+            **basis_kwargs(correlation_auxbasis))
 
     if comm is not None and comm.Get_size() > 1:
         from ._mpi import _run_domain_mpi
@@ -642,55 +728,53 @@ def kernel(mf, static=None, *, boys_grouping=None, frozen=None, domain_link=Fals
 
 
 @memory_calculation
-def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=None, domain_link=False,
-                   controls, comm=None, include_hf=False, lo_kwargs=None, merge_identical=True,
-                   build_static=None, parallel_scf_jk=True, correlation_auxbasis=None,
-                   mp2_aux_svd_tol=1e-3):
-    """Return ``(energy, mol_bar)`` on root; worker ranks return ``None``.
+def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=None,
+                   domain_link=False, controls, comm=None, include_hf=False,
+                   lo_kwargs=None, merge_identical=True, build_static=None,
+                   parallel_scf_jk=True, correlation_auxbasis=None, mp2_aux_svd_tol=1e-3):
+    """Return ``(energy, mol_bar)`` on rank zero and ``None`` on workers.
 
-    ``mp2_aux_svd_tol=1e-3`` follows :func:`kernel`. The fixed-rank NAF
-    subspace response joins the ED factor cotangent before its DF reverse;
-    it does not add an integral pass. Derivatives at rank changes are undefined.
-    ``correlation_auxbasis`` selects local correlation fitting independently
-    of HF/Fock/SCF response. ``None`` preserves the existing fitting workflow.
-    A selection callback inherits the explicit correlation basis.
-    Discrete selections and the Laplace grid are fixed. ``boys_grouping="system"``
-    builds one molecular fragment and uses the same preparation, selected
-    solver and response as domain calculations. Its ``lo_kwargs`` and frozen
-    setting are used when selecting that fragment. Domain calls use the
-    settings saved in ``static``.
-    Domain calls may instead supply ``build_static(mf)``. It runs once on
-    a detached, phase-fixed reference after the single differentiated SCF,
-    and returns fixed ``DomainSelections``. AO overlap/Fock data are built
-    once and shared by selection and differentiable common preparation.
-    Selection leaves the live SCF tree retained by its pullback unchanged. ``static`` and
-    ``build_static`` are mutually exclusive. Explicit ``boys_grouping`` uses neither.
-    Identical domain frames share one selected solve and pullback unless the diagnostic
-    option ``merge_identical=False`` is supplied. Public targets stay singleton.
-    Multi-rank domain calls distribute whole groups and weak endpoints.
-    Worker ``build_mf`` must accept ``mo_coeff_init``, ``mo_energy_init``,
-    ``mo_occ_init`` and ``e_tot_init``, adopt their supplied values, and skip
-    SCF. Workers may pass ``None`` for selections and controls; ``build_static``
-    runs only on root. Results are returned only on communicator rank zero.
-    The default ``parallel_scf_jk=True`` distributes DF J/K contractions in SCF,
-    common-data preparation and their coordinate pullbacks.
-    With this option, workers first build an unrun reference with placeholder
-    canonical arrays to prepare compatible global DF factors, then adopt
-    root's converged state.
-    An attached out-of-core CDERI source must be available on every rank.
-    ``parallel_scf_jk=False`` retains root-only SCF and common response.
-    Serial and single-rank calls never activate this executor.
-    All root-owned calls, including MPI fragment execution, scope the complete
-    SCF pullback for DF geometry fusion, response caching, resident DF buffer
-    sharing and dense-BLAS controller reuse. Enable
-    PYSCFAD_DF_SHARED_COTANGENT before tracing build_mf to use shared buffers;
-    build_mf must include their DF producer. A caller-owned complete reverse
-    scope is reused. See README_SERIAL_DF_SCF.md for staged/prebuilt DF cases.
+    ``mol_bar.coords`` contains the nuclear gradient (hartree/bohr).
+    The default energy and gradient include correlation only. Set
+    ``include_hf=True`` for the total. Trace only the nuclear coordinates
+    of ``mol``. The local auxiliary fitting metric must be positive definite.
+
+    ``build_mf(mol)`` supplies the converged reference for a single
+    differentiated SCF calculation. Choose one of ``static``,
+    ``boys_grouping`` or ``build_static(mf)``. The callback runs once on
+    a detached, phase-fixed reference and returns ``DomainSelections``.
+    It shares the AO overlap and Fock matrices with the gradient calculation
+    and inherits ``correlation_auxbasis``.
+
+    Solver, grouping and fitting options follow :func:`kernel`. The gradient
+    includes the response of the retained auxiliary subspace at fixed rank.
+    The factor derivative enters the same density-fitting pullback, requiring
+    no additional integral pass. Derivatives at rank changes are undefined.
+
+    With MPI, ranks divide the domain groups and weak-pair endpoints.
+    ``parallel_scf_jk=True`` also distributes J/K contractions during SCF,
+    orbital preparation and their pullbacks. Set it to ``False`` for
+    root-only SCF and common orbital response. Only rank zero needs selections,
+    controls and the selection callback. All ranks need access to any attached
+    out-of-core CDERI file.
+
+    On workers, ``build_mf`` must accept ``mo_coeff_init``, ``mo_energy_init``,
+    ``mo_occ_init`` and ``e_tot_init`` and adopt those values without running
+    SCF. For distributed J/K, workers first receive placeholder arrays to
+    prepare the density-fitting factors, then the converged state.
+
+    For shared SCF density-fitting buffers, enable ``PYSCFAD_DF_SHARED_COTANGENT``
+    before tracing ``build_mf`` and include the factor producer in the traced
+    calculation. A root-only SCF pullback reuses an enclosing reverse scope.
+    See ``README_SERIAL_DF_SCF.md`` for prebuilt factors.
     """
-    boys_grouping = _shared_grouping(static, boys_grouping, frozen, comm, lo_kwargs, domain_link)
+    boys_grouping = _shared_grouping(
+        static, boys_grouping, frozen, comm, lo_kwargs, domain_link)
     rank = 0 if comm is None else comm.Get_rank()
-    controls = _root_call(comm, rank, lambda: normalize_mp2_controls(controls, defer_grid=True),
-                          "control validation")
+    controls = _root_call(
+        comm, rank, lambda: normalize_mp2_controls(controls, defer_grid=True),
+        "control validation",
+    )
 
     def initialize():
         scf_response._coordinate_only(mol)
@@ -711,23 +795,24 @@ def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=Non
             if empty is not None:
                 return empty
             selector = lambda reference: build_domain_selections(
-                reference, boys_grouping=boys_grouping, frozen=0 if frozen is None else frozen,
-                lo_kwargs=lo_kwargs, domain_link=domain_link, **basis_kwargs(correlation_auxbasis))
+                reference, boys_grouping=boys_grouping,
+                frozen=0 if frozen is None else frozen,
+                lo_kwargs=lo_kwargs, domain_link=domain_link,
+                **basis_kwargs(correlation_auxbasis))
         selected = static
         scf_data = getattr(scf_pullback, 'scf_data', None)
         scf_data_pullback = prepared_domain = None
         if selector is not None:
-            # Distributed MP2 already owns endpoint work across ranks. Preserve
-            # that executor; CCSD's root-owned weak completion can reuse selection.
+            # MPI distributes the weak-pair work after selection on rank zero.
             selected, scf_data, scf_data_pullback, prepared_domain = _select_domain_reference(
                 mf, selector, reuse_weak=comm is None or comm.Get_size() == 1,
                 scf_data=scf_data,
                 **basis_kwargs(correlation_auxbasis))
-        return _initialize(mf, selected, controls, with_grad=True,
-                           mp2_aux_svd_tol=mp2_aux_svd_tol,
-                           scf_pullback=scf_pullback, scf_data=scf_data,
-                           scf_data_pullback=scf_data_pullback,
-                           prepared_domain=prepared_domain, **basis_kwargs(correlation_auxbasis))
+        return _initialize(
+            mf, selected, controls, with_grad=True, mp2_aux_svd_tol=mp2_aux_svd_tol,
+            scf_pullback=scf_pullback, scf_data=scf_data,
+            scf_data_pullback=scf_data_pullback, prepared_domain=prepared_domain,
+            **basis_kwargs(correlation_auxbasis))
 
     if comm is not None and comm.Get_size() > 1:
         from ._mpi import _run_domain_mpi

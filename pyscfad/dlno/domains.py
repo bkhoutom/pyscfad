@@ -1,8 +1,12 @@
-"""Construct Boys domains, screen pairs and reuse reference preparations.
+"""Build the occupied pair graph and the AO domains of Boys orbitals.
 
-The domain plan contains fixed labels. A gradient evaluation can also retain
-the current response through SelectionResponse. Energy-only calculations
-may reuse the last preparation while the reference and selection are live.
+Each target record refers to one localized occupied orbital. The column index
+is stored in ``frag_lolist[i][0]``, while pair matrices use the record index
+``i``. A physical group can share a domain across several target records.
+
+Selection fixes the discrete choices used by energies and gradients.
+``SelectionResponse`` retains the derivatives of the continuous orbital data
+for the current gradient call. Energy calls can reuse a numerical snapshot.
 """
 from dataclasses import dataclass, replace
 from functools import partial
@@ -42,29 +46,50 @@ def build_domain_selections(
     boys_grouping="singleton", correlation_auxbasis=None, full_domain=False,
     mp2_laplace_points=6, mp2_grid=None, domain_link=False, atom_reference=None,
 ):
-    """Select the global pair graph and lightweight fragment domain plans.
+    """Select primary and extended domains for a converged DF-RHF reference.
 
-    Fragment order is independent of global Boys column order. The pair
-    graph is chosen from concrete reference data. ED ranks and QR anchors
-    are finalized from the current reference when each fragment is prepared.
-    ``boys_grouping="atom"`` shares strong frames within Löwdin atom groups;
-    weak screens and target records remain individual occupied orbitals.
-    ``boys_grouping="atom_singleton"`` uses the same atom domains and MP2
-    partition, with one LIS and CC correction per original occupied orbital.
-    For these two modes, pass the first geometry's DomainSelections as
-    ``atom_reference`` to break population ties (<1e-5) for orbitals matched
-    by absolute overlap (>0.99). Use the same atoms, order and AO basis.
-    ``boys_grouping="system"`` automatically uses full molecular domains
-    and puts every active occupied target in one physical fragment.
-    ``"molecule"`` is accepted as a compatibility alias for ``"system"``.
-    ``full_domain=True`` expands every fragment's domains to the full system
-    without changing its targets or physical grouping.
-    ``domain_link=True`` tightens intra-component pair screening and shares
-    virtual support for targets in linked compact Boughton–Pulay domains.
-    Fit one global MP2 and D/W quadrature from the full active canonical spectrum
-    and save it for all domains. ``mp2_laplace_points`` defaults to six;
-    ``mp2_grid=(roots, weights)`` saves an explicit override. Neither changes
-    the independently fitted per-fragment triples grids.
+    Localize the active occupied orbitals, construct Boughton–Pulay (BP)
+    atom lists and screen pairs in the primary domains. Strong partners
+    determine the extended domain (ED) for each target. ED orbital ranks
+    and QR anchors are resolved later, during fragment preparation.
+
+    Args:
+        mf: Converged closed-shell density-fitted RHF reference.
+        frozen: Number of frozen occupied orbitals or explicit MO indices.
+        thresholds: Optional ``BoysDomainThresholds`` for domain selection.
+        lo_kwargs: Options for Boys or lambda-Boys localization.
+        target_coeff: Optional real AO coefficients of shape (nao, nocc)
+            spanning the active occupied space. Columns must be orthonormal
+            in the AO metric. Supplying them skips the initial localization.
+        frag_lolist: Singleton lists of Boys column indices in target order.
+            Each active occupied column must occur exactly once.
+        pair_energy_model: Use multipole estimates, exact MP2 scores or
+            treat all pairs as strong. Weak corrections use multipoles.
+        boys_grouping: How targets share their spaces. See below.
+        correlation_auxbasis: Auxiliary basis for correlation fitting.
+        full_domain: Expand every domain to the whole molecule while
+            preserving target labels and physical groups.
+        mp2_laplace_points: Number of points for the global MP2 and D/W
+            quadrature fitted to the active canonical spectrum.
+        mp2_grid: Explicit (roots, weights) overriding that fit. Fragment
+            triples quadratures are independent of this choice.
+        domain_link: Tighten screening within linked compact BP domains
+            and share their virtual support.
+        atom_reference: First-geometry selections for atom grouping with
+            the same atoms, ordering and AO basis. For population differences
+            below 1e-5, retain the previous assignment when the absolute
+            orbital overlap exceeds 0.99.
+
+    Returns:
+        A ``DomainSelections`` with one row per target in ``strong_mask``.
+        Entry (i, j) means that target i includes occupied partner j.
+
+    With ``singleton`` each target has its own domain. Both ``atom`` and
+    ``atom_singleton`` share domains and the MP2 partition within Löwdin
+    atom groups. The latter builds a separate local interacting space (LIS)
+    and CC correction for each target. Weak screening always retains orbital
+    labels. ``system`` (alias ``molecule``) places all targets in one group
+    and uses full molecular domains.
     """
     from .domain_orbitals import (
         DomainData, TargetOccupiedData, _reference_metric_space,
@@ -112,28 +137,34 @@ def build_domain_selections(
         elif target_coeff is not None:
             # Supplied frames need not be a stationary Boys solution.
             response = None
+
+    # Use the same active space for the quadrature and the Boys rotation.
     overlap, fock = map(_host_array, build_scf_data(mf) if scf_data is None else scf_data)
     if numpy.iscomplexobj(overlap) or numpy.iscomplexobj(fock):
         raise NotImplementedError("Boys DLNO requires real overlap and Fock matrices")
     if not numpy.isfinite(overlap).all() or not numpy.isfinite(fock).all():
         raise ValueError("Boys overlap and Fock must be finite")
     active_occ, active_vir, projected_out = _extract_active_indices(mf, frozen)
-    occupied, virtual = (_host_array(mf.mo_coeff)[:, indices] for indices in (active_occ, active_vir))
+    occupied, virtual = (
+        _host_array(mf.mo_coeff)[:, indices] for indices in (active_occ, active_vir))
     if not active_occ.size or not active_vir.size:
         raise ValueError("Boys domains require active occupied and virtual spaces")
     from ._mp2_triples_quadrature import build_mp2_grid
     spectrum = _host_array(mf.mo_energy)
     selected_grid, grid_diagnostics = build_mp2_grid(
         spectrum[active_occ], spectrum[active_vir], grid=mp2_grid, points=mp2_laplace_points)
+
     with resource_profile.section('dlno.domain.selection.boys', reused=target_coeff is not None):
-        targets = _host_array((_build_boys_targets(mol, occupied, options, fock=fock)
-                              if options.get('method') == 'lambda_boys' else
-                              _build_boys_targets(mol, occupied, options))
-                             if target_coeff is None else target_coeff)
+        targets = _host_array(
+            (_build_boys_targets(mol, occupied, options, fock=fock)
+             if options.get('method') == 'lambda_boys'
+             else _build_boys_targets(mol, occupied, options))
+            if target_coeff is None else target_coeff)
     if numpy.iscomplexobj(targets):
         raise NotImplementedError("Boys targets must be real")
     if (targets.shape != occupied.shape or not numpy.isfinite(targets).all()
-            or not numpy.allclose(targets.T @ overlap @ targets, numpy.eye(active_occ.size), atol=1e-8, rtol=1e-8)):
+            or not numpy.allclose(targets.T @ overlap @ targets, numpy.eye(active_occ.size),
+                                  atol=1e-8, rtol=1e-8)):
         raise ValueError("Boys target columns must be an orthonormal active occupied frame")
     rotation = occupied.T @ overlap @ targets
     residual = targets - occupied @ rotation
@@ -141,6 +172,9 @@ def build_domain_selections(
             or numpy.max(abs(residual)) > 1e-8):
         raise ValueError("Boys targets must span the active occupied space")
     groups = _validate_boys_target_groups(frag_lolist, active_occ.size)
+
+    # Both paths produce the same projected atomic orbitals (PAOs). For a
+    # gradient, keep the pullback through the projection and normalization.
     common = products = None
     if response is not None:
         common, pao_parent, products = response.prepare_reference(
@@ -162,7 +196,9 @@ def build_domain_selections(
         pao_coeff = raw_pao[:, pao_parent] / numpy.sqrt(norm2[pao_parent])
         pao_products = _reference_pao_products(pao_coeff, overlap)
         overlap_targets = overlap @ targets
-        products = _WeakScreenProducts(pao_products, tuple(overlap_targets[:, group] for group in groups))
+        products = _WeakScreenProducts(
+            pao_products, tuple(overlap_targets[:, group] for group in groups))
+
     with resource_profile.section('dlno.domain.selection.atom_support'):
         if boys_grouping == "system":
             physical_groups = (numpy.arange(len(groups), dtype=numpy.int32),)
@@ -172,16 +208,22 @@ def build_domain_selections(
             physical_groups = tuple(numpy.array([i], dtype=numpy.int32) for i in range(len(groups)))
         ao2pao = numpy.full(mol.nao, -1, dtype=numpy.int32)
         ao2pao[pao_parent] = numpy.arange(pao_parent.size)
+
+        # Use record order from here on. The three BP cutoffs select PAO
+        # centers, primary occupied support and the ED atom list, respectively.
         ordered = targets[:, [int(group[0]) for group in groups]]
-        compact, primary_bp, tight = (get_bp_domain(mol, ordered, overlap, bp_thr=cutoff,
-                                                   atom_order="population")
-                                      for cutoff in (thresholds.bp_occ, thresholds.bp_primary, thresholds.bp_ed))
+        compact, primary_bp, tight = (
+            get_bp_domain(mol, ordered, overlap, bp_thr=cutoff, atom_order="population")
+            for cutoff in (thresholds.bp_occ, thresholds.bp_primary, thresholds.bp_ed))
         pao_bp = get_bp_domain(mol, pao_coeff, overlap, bp_thr=thresholds.bp_pao)
         primary = get_primary_domain(mol, primary_bp, pao_bp, ao2pao)
         nfrag = len(groups)
         if full_domain:
-            compact, primary_bp, tight, primary = [tuple(numpy.arange(mol.natm, dtype=numpy.int32) for _ in groups) for _ in range(4)]
-            pao_bp = tuple(numpy.arange(mol.natm, dtype=numpy.int32) for _ in range(pao_parent.size))
+            compact, primary_bp, tight, primary = [
+                tuple(numpy.arange(mol.natm, dtype=numpy.int32) for _ in groups)
+                for _ in range(4)]
+            pao_bp = tuple(numpy.arange(mol.natm, dtype=numpy.int32)
+                           for _ in range(pao_parent.size))
         if boys_grouping in ("atom", "atom_singleton"):
             # Each orbital keeps its own weak target on the group's common support.
             # Compact lists stay individual for the existing near-distance forcing.
@@ -192,6 +234,9 @@ def build_domain_selections(
                 for i in members:
                     primary_bp[i], primary[i] = common_bp, common_primary
             primary_bp, primary = tuple(primary_bp), tuple(primary)
+
+    # Start with primary spaces only. The pair screen below determines
+    # strong partners and the slot of each target in its own ED.
     empty = numpy.zeros(0, dtype=numpy.int32)
     fragments = [None] * nfrag
     reuse_primary = (response is None and not full_domain
@@ -228,6 +273,9 @@ def build_domain_selections(
                     primary[i], ao, primary_bp[i], norm_keep, span_keep, weak_virtual, -1)
                 del preparation
                 continue
+
+            # Project the target onto the primary AO block D by solving
+            # S_DD C_D = (S C)_D. Remove its retained span from the PAOs.
             ao = tools.ao_index_by_atom(mol, primary[i]).astype(numpy.int32)
             s22 = overlap[numpy.ix_(ao, ao)]
             raw_occ = numpy.linalg.solve(s22, overlap_targets[numpy.ix_(ao, group)])
@@ -237,11 +285,14 @@ def build_domain_selections(
             weak_virtual = None
             if norm_keep.size:
                 normalized = raw_occ[:, norm_keep] / numpy.sqrt(norm2[norm_keep])
-                occ_span, span_keep = _reference_metric_space(normalized, s22, thresholds.metric_rank)
+                occ_span, span_keep = _reference_metric_space(
+                    normalized, s22, thresholds.metric_rank)
                 weak_virtual, weak_coeff = _reference_pao_overlap_selection(
-                    mol, pao_coeff, ao2pao, overlap, parent_atoms=primary_bp[i], support_atoms=primary_bp[i],
+                    mol, pao_coeff, ao2pao, overlap,
+                    parent_atoms=primary_bp[i], support_atoms=primary_bp[i],
                     representation_atoms=primary[i], completeness_threshold=thresholds.bp_pao,
-                    overlap_threshold=thresholds.domain_pao, occupied_for_projection=occ_span, metric_threshold=thresholds.metric_rank,
+                    overlap_threshold=thresholds.domain_pao, occupied_for_projection=occ_span,
+                    metric_threshold=thresholds.metric_rank,
                     preprojection_cache=pao_preprojections, pao_products=pao_products,
                 )
                 if not weak_coeff.shape[1]:
@@ -257,24 +308,32 @@ def build_domain_selections(
                         mol, screen, support, thresholds.multipole_order, ao_moments=ao_moments))
                     del screen
                 del weak_coeff
-            fragments[i] = FragmentDomainSelection(i, group.copy(), None, empty, empty, empty, empty, empty,
-                            None, primary[i], ao, primary_bp[i], norm_keep, span_keep, weak_virtual, -1)
+            fragments[i] = FragmentDomainSelection(
+                i, group.copy(), None, empty, empty, empty, empty, empty, None,
+                primary[i], ao, primary_bp[i], norm_keep, span_keep, weak_virtual, -1)
     del pao_preprojections, ao_moments
+
     if common is None:
-        common = DomainData(overlap, fock, occupied, virtual,
-                            _host_array(mf.mo_energy)[active_occ], _host_array(mf.mo_energy)[active_vir], targets,
-                            pao_coeff, tuple(TargetOccupiedData(targets[:, group]) for group in groups))
-    static = DomainSelections(frozen, thresholds, active_occ, active_vir, projected_out, pao_parent,
-                              ao2pao, groups, (None,) * nfrag, numpy.zeros((nfrag, nfrag), dtype=bool), tuple(fragments),
-                              lo_kwargs=options, target_reference_coeff=targets.copy(), target_reference_coords=_host_array(mol.atom_coords()).copy(),
-                              compact_bp_domain=compact, primary_bp_domain=primary_bp, tight_bp_domain=tight,
-                              pao_bp_domain=pao_bp, primary_domain=primary, pair_energy_model=model,
-                              boys_grouping=boys_grouping, domain_link=bool(domain_link),
-                              mp2_grid=selected_grid, mp2_grid_diagnostics=grid_diagnostics,
-                              physical_groups=tuple(tuple(int(i) for i in members)
-                                                    for members in physical_groups),
-                              correlation_basis_identity=(basis_identity(mf, correlation_auxbasis)
-                                  if model == "exact" and correlation_auxbasis is not None else None))
+        common = DomainData(
+            overlap, fock, occupied, virtual, _host_array(mf.mo_energy)[active_occ],
+            _host_array(mf.mo_energy)[active_vir], targets, pao_coeff,
+            tuple(TargetOccupiedData(targets[:, group]) for group in groups))
+    static = DomainSelections(
+        frozen, thresholds, active_occ, active_vir, projected_out, pao_parent,
+        ao2pao, groups, (None,) * nfrag, numpy.zeros((nfrag, nfrag), dtype=bool),
+        tuple(fragments), lo_kwargs=options, target_reference_coeff=targets.copy(),
+        target_reference_coords=_host_array(mol.atom_coords()).copy(),
+        compact_bp_domain=compact, primary_bp_domain=primary_bp, tight_bp_domain=tight,
+        pao_bp_domain=pao_bp, primary_domain=primary, pair_energy_model=model,
+        boys_grouping=boys_grouping, domain_link=bool(domain_link),
+        mp2_grid=selected_grid, mp2_grid_diagnostics=grid_diagnostics,
+        physical_groups=tuple(tuple(int(i) for i in members) for members in physical_groups),
+        correlation_basis_identity=(
+            basis_identity(mf, correlation_auxbasis)
+            if model == "exact" and correlation_auxbasis is not None else None))
+
+    # The gradient path carries endpoint derivatives through screening.
+    # Forward selection can reuse endpoints from the primary loop.
     endpoints = None
     pair_response = None
     screening_mf = mf
@@ -297,6 +356,9 @@ def build_domain_selections(
     strong = screen.domain_mask
     if response is not None:
         response.complete_weak(static, strong, endpoints, pair_response)
+
+    # All members of a group share the same partner row. Linking can
+    # enlarge the virtual support without adding occupied partners.
     fragments = list(static.fragments)
     for members in physical_groups:
         i = int(members[0])
@@ -330,7 +392,8 @@ def build_domain_selections(
 def _validate_reference(mf, frozen):
     if not isinstance(mf, RHF) or isinstance(mf, KohnShamDFT):
         raise NotImplementedError("Boys DLNO requires a restricted Hartree-Fock (RHF) reference")
-    if any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree_util.tree_leaves((mf.mol, mf.mo_coeff))):
+    if any(isinstance(leaf, jax.core.Tracer)
+           for leaf in jax.tree_util.tree_leaves((mf.mol, mf.mo_coeff))):
         raise ValueError("build domain selections from concrete data before tracing")
     if not getattr(mf, "converged", False):
         raise ValueError("Boys domain construction requires converged DF-RHF")
@@ -344,7 +407,8 @@ def _validate_reference(mf, frozen):
         raise NotImplementedError("Boys DLNO requires a restricted closed-shell reference")
     if any(numpy.iscomplexobj(value) for value in (coeff, occ, energy)):
         raise NotImplementedError("Boys DLNO requires real orbitals")
-    if not all(numpy.isfinite(value).all() for value in (coeff, occ, energy, _host_array(mf.mol.atom_coords()))):
+    if not all(numpy.isfinite(value).all()
+               for value in (coeff, occ, energy, _host_array(mf.mol.atom_coords()))):
         raise ValueError("Boys reference inputs must be finite")
     if frozen is None:
         return
@@ -364,6 +428,10 @@ def _validate_reference(mf, frozen):
 
 
 def _extract_active_indices(mf, frozen):
+    """Return active occupied, active virtual and excluded PAO directions.
+
+    The PAO projector removes all occupied and frozen virtual orbitals.
+    """
     pt = dfmp2.MP2(mf, frozen=frozen)
     masks = _mo_splitter(pt)
     active_occ = numpy.where(_host_array(masks[1], bool))[0].astype(numpy.int32)
@@ -376,13 +444,15 @@ def _extract_active_indices(mf, frozen):
     return active_occ, active_vir, projected_out
 
 
-class _BPCompleteness:
-    """Grow an overlap Cholesky factor and its transformed orbital RHS.
+# Boughton–Pulay atom selection
 
-    AO blocks are appended in atom-selection order. For S_DD = L L.T,
-    completeness is ||solve(L, (S C)_D)||**2. Only the Schur complement
-    of a newly appended block needs factoring. Non-positive-definite
-    blocks retain the previous general-solve behavior.
+class _BPCompleteness:
+    """Update the projected orbital norm as each atom joins the domain.
+
+    For ``S_DD = L @ L.T``, completeness is the squared norm of the
+    solution to ``L x = (S C)_D``. Appending one AO block requires only
+    a Cholesky factorization of its Schur complement. If that fails,
+    use a general solve on the full domain for all remaining steps.
     """
 
     def __init__(self, overlap, rhs):
@@ -440,10 +510,16 @@ class _BPCompleteness:
 
 def get_bp_domain(mol, mos, s1e=None, bp_thr=0.999,
                   q_thr=None, atmlst=None, *, atom_order="distance"):
-    """BP domains based on partial Mulliken charges.
+    """Return the Boughton–Pulay atom list for each orbital column.
 
-    Occupied domains grow by decreasing absolute atom population. PAO domains
-    retain the default distance ordering about the largest-population atom.
+    Seed the domain with atoms whose absolute Mulliken population exceeds
+    ``q_thr``. Add atoms until the projected orbital norm squared reaches
+    ``bp_thr`` or the atom list is exhausted. Occupied domains grow by
+    decreasing population. PAO domains grow by distance from the atom
+    with largest population.
+
+    ``mos`` has shape (nao, nmo) or (nao,). If ``atmlst`` restricts the
+    candidates, the returned indices still refer to atoms in ``mol``.
     """
     if atom_order not in ("distance", "population"):
         raise ValueError("atom_order must be 'distance' or 'population'")
@@ -503,7 +579,10 @@ def get_bp_domain(mol, mos, s1e=None, bp_thr=0.999,
 
 
 def get_primary_domain(mol, lmo_bp_domain, pao_bp_domain, ao2pao_map=None):
-    """Extend each occupied BP domain by the BP domains of its PAOs."""
+    """Extend each occupied BP domain by the BP domains of its PAOs.
+
+    A negative entry in ``ao2pao_map`` marks an AO discarded after projection.
+    """
     if ao2pao_map is None:
         ao2pao_map = numpy.arange(mol.nao)
 
@@ -516,32 +595,36 @@ def get_primary_domain(mol, lmo_bp_domain, pao_bp_domain, ao2pao_map=None):
         for a in lmo_bp_domain[i]:
             _tmp = ao2pao_map[slice(*aoslices[a])]
             pao_idx = _tmp[_tmp >= 0]
-            _atms = numpy.union1d(_atms, _union_index_lists([pao_bp_domain[index] for index in pao_idx]))
+            _atms = numpy.union1d(
+                _atms, _union_index_lists([pao_bp_domain[index] for index in pao_idx]))
         pd_atmlst.append(numpy.union1d(lmo_bp_domain[i], _atms))
 
     return tuple(numpy.asarray(atoms, dtype=numpy.int32) for atoms in pd_atmlst)
 
 
 def atom_distance(mol, atmlst=None):
-    """Atomic distance array
-    """
+    """Pairwise distances in bohr, in the order of the supplied atom indices."""
     if atmlst is None:
         atmlst = numpy.arange(mol.natm)
-    coords = numpy.asarray(mol.atom_coords())[numpy.asarray(atmlst)].reshape(-1,3)
-    diff = coords[:,None,:] - coords[None,:,:]
+    coords = numpy.asarray(mol.atom_coords())[numpy.asarray(atmlst)].reshape(-1, 3)
+    diff = coords[:, None, :] - coords[None, :, :]
     return numpy.linalg.norm(diff, axis=-1)
 
 
 def _union_index_lists(arrays):
     arrays = [numpy.asarray(array, dtype=numpy.int32).reshape(-1) for array in arrays]
-    return numpy.unique(numpy.concatenate(arrays)).astype(numpy.int32) if arrays else numpy.zeros(0, dtype=numpy.int32)
+    return (numpy.unique(numpy.concatenate(arrays)).astype(numpy.int32)
+            if arrays else numpy.zeros(0, dtype=numpy.int32))
 
+
+# Orbital pair scores and occupied domain membership
 
 def _group_domain_mask(orbital_mask, groups):
-    """Union individual partners over targets, without promoting partner groups.
+    """Share the union of partner orbitals within each target group.
 
-    Rows are directed domain membership, not a symmetric pair classification.
-    All target members share one row and include their own complete group.
+    If i and k share a group and only k has a strong pair with j, target
+    i also includes j. Target j can still exclude i. This directionality
+    determines whether the weak correction supplies half or all of a pair.
     """
     orbital_mask = numpy.asarray(orbital_mask, dtype=bool)
     if orbital_mask.ndim != 2 or orbital_mask.shape[0] != orbital_mask.shape[1]:
@@ -562,12 +645,13 @@ def _group_domain_mask(orbital_mask, groups):
 
 
 def _exact_boys_pair_scores(mf, common, static, *, correlation_auxbasis=None):
-    """Concrete exact classification through two labelled occupied contractions.
+    """Compute exact opposite-spin MP2 scores for screening.
 
-    Project amplitudes only after canonical denominators have been applied.
-    This is the native exact screening convention (twice directed OS,
-    then combine orientations), without constructing occupied weight matrices.
-    One virtual pair is held at a time.
+    For one virtual pair (a, b), contract the auxiliary index of ``lov[P,i,a]``
+    to get (ia|jb). Divide by ε_i + ε_j − ε_a − ε_b in the canonical basis,
+    then rotate both occupied indices of the integrals and amplitudes into
+    target order. The directed score includes a spin factor of two. Sum both
+    orientations for distinct targets and count the diagonal once.
     """
     pt = dfmp2.MP2(mf, frozen=static.frozen)
     eris = pt.ao2mo()
@@ -602,7 +686,11 @@ def _exact_boys_pair_scores(mf, common, static, *, correlation_auxbasis=None):
 
 
 def _link_compact_domains(compact, strength, forced, strong, threshold):
-    """Promote internal pairs in place and map tagged targets to shared virtual support."""
+    """Link compact domains that share at least two atoms, transitively.
+
+    For eligible components, promote pairs in ``strong`` in place using the
+    tighter cutoff. Return the members that contribute virtual support.
+    """
     # Each BP list contains distinct atom indices. The product counts shared atoms.
     sizes = numpy.array([len(atoms) for atoms in compact])
     atoms = numpy.concatenate(compact).astype(numpy.intp, copy=False)
@@ -633,7 +721,11 @@ class _PairScreen(NamedTuple):
 
 
 def _screen_pair_response(endpoints, static, mask, response):
-    """Differentiate only missing shares in the final occupied domains."""
+    """Differentiate the missing shares of pairs after target grouping.
+
+    Weight each pair energy and both endpoint cotangents by the same
+    fraction. Accumulate by target so each endpoint needs one pullback.
+    """
     from .scf_response import add_cotangent
     from .weak_pairs import pair_energy_and_grad, weak_pair_indices, weak_pair_weight
     order = static.thresholds.multipole_order
@@ -649,8 +741,9 @@ def _screen_pair_response(endpoints, static, mask, response):
             energy += weight * value
             for index, bar in zip((left, right), bars):
                 bar = jax.tree_util.tree_map(lambda x: weight * x, bar)
-                accumulated[index] = (bar if index not in accumulated else
-                    jax.tree_util.tree_map(add_cotangent, accumulated[index], bar))
+                accumulated[index] = (
+                    bar if index not in accumulated
+                    else jax.tree_util.tree_map(add_cotangent, accumulated[index], bar))
             jax.block_until_ready((energy, accumulated))
     response.update(pairs=pairs, energy=xp.real(energy), endpoint_bars=accumulated)
 
@@ -666,18 +759,18 @@ def screen_pair_domains(mf, common, static, model='multipole', full_domain=False
                         _primary_preparations=None):
     """Classify pairs and form the membership masks used by both energies and forces.
 
-    When supplied, ``prepared_endpoints`` is cleared and filled with each
-    available endpoint and its orbital pullback from this evaluation. The
-    mapping belongs to this exact reference and is consumed by
-    :func:`weak_pair_energy_and_grad` after the final strong mask is known.
-    Private product inputs belong to the same reference: a preparation carries
-    its ambient pullback; plain products serve forward-only selection.
-    ``_reference_endpoints`` reuses compact endpoints built from that same
-    forward selection's primary spaces. It must not replace response replay.
-    ``_primary_preparations`` transfers the live primary orbital reverse rules
-    constructed during selection, avoiding a second numerical space build.
-    ``_pair_response`` receives the final weak energy and compact endpoint bars
-    from the same pair evaluations used for classification.
+    The symmetric pair scores determine which pairs are strong. The final
+    directed domain mask determines the weak correction, even when exact
+    scores replace multipoles for the classification.
+
+    In a gradient evaluation, ``prepared_endpoints`` collects each endpoint
+    and its orbital pullback for ``weak_pair_energy_and_grad``. The optional
+    ``_primary_preparations`` transfer pullbacks from primary selection.
+    ``_pair_response`` receives the weak energy and endpoint cotangents
+    computed with the final mask. All belong to the current reference.
+
+    Energy calculations can instead reuse ``_reference_endpoints`` from
+    the primary spaces. These contain only numerical values.
     """
     from .weak_pairs import (
         _cached_weak_screen_products, _fake_mol_with_traced_centers, _forward_weak_screens,
@@ -732,8 +825,8 @@ def screen_pair_domains(mf, common, static, model='multipole', full_domain=False
                 atoms = tuple(int(atom) for atom in fragment.primary_atoms)
                 supports.setdefault(atoms, []).append(index)
         for atoms, indices in supports.items():
-            # Raw AO operators depend on the ordered support, not the target.
-            # Keep only this group's arrays; no AO reverse tape is made here.
+            # Share AO operators across all targets on this ordered support.
+            # Release the raw moments before moving to a different support.
             fake_mol = _fake_mol_with_traced_centers(mf.mol, atoms)
             ao_moments = _origin_zero_moments(fake_mol, max(1, order - 1))
             for index in indices:
@@ -761,6 +854,9 @@ def screen_pair_domains(mf, common, static, model='multipole', full_domain=False
                 endpoints[index] = pad_endpoint(prepared_endpoints[index][0])
             del ao_moments, fake_mol
         pao_preparations.clear()
+
+    # Evaluate each unordered pair once. Close pairs and pairs without
+    # both endpoints must be included in the explicit domain calculation.
     weak = numpy.zeros((nfrag, nfrag))
     forced = numpy.eye(nfrag, dtype=bool)
     coordinates = numpy.asarray(mf.mol.atom_coords())
@@ -772,15 +868,18 @@ def screen_pair_domains(mf, common, static, model='multipole', full_domain=False
                 atoms_left = static.compact_bp_domain[left]
             if atoms_right is None or len(atoms_right) == 0:
                 atoms_right = static.compact_bp_domain[right]
-            separation = numpy.linalg.norm(coordinates[numpy.asarray(atoms_left), None, :]
-                                        - coordinates[None, numpy.asarray(atoms_right), :], axis=-1).min()
+            separation = numpy.linalg.norm(
+                coordinates[numpy.asarray(atoms_left), None, :]
+                - coordinates[None, numpy.asarray(atoms_right), :],
+                axis=-1).min()
             if (endpoints[left] is None or endpoints[right] is None
                     or separation < static.thresholds.near_pair_distance):
                 forced[left, right] = forced[right, left] = True
                 continue
             value = float(_multipole_pair_energy(endpoints[left], endpoints[right], order))
             if not numpy.isfinite(value):
-                raise RuntimeError(f"nonfinite Boys screening pair estimate for targets {left}, {right}")
+                raise RuntimeError(
+                    f"nonfinite Boys screening pair estimate for targets {left}, {right}")
             weak[left, right] = weak[right, left] = value
     from .local_df import basis_kwargs
     exact = (_exact_boys_pair_scores(mf, common, static, **basis_kwargs(correlation_auxbasis))
@@ -791,7 +890,8 @@ def screen_pair_domains(mf, common, static, model='multipole', full_domain=False
     strong = (strength > threshold) | forced
     linked_members = {}
     if getattr(static, 'domain_link', False):
-        linked_members = _link_compact_domains(static.compact_bp_domain, strength, forced, strong, threshold)
+        linked_members = _link_compact_domains(
+            static.compact_bp_domain, strength, forced, strong, threshold)
     strong = strong | strong.T
     numpy.fill_diagonal(strong, True)
     mask = strong
@@ -802,8 +902,16 @@ def screen_pair_domains(mf, common, static, model='multipole', full_domain=False
     return _PairScreen(pair, weak, forced, strong, mask, linked_members)
 
 
+# Reuse within one gradient calculation
+
 class SelectionResponse:
-    """Share live orbital preparations and weak-pair derivatives with the driver."""
+    """Pass live orbital and weak-pair derivatives from selection to the driver.
+
+    A callback can try several selections. Preparing a new one drops the
+    previous work. Only the final object passed to ``bind`` can be consumed
+    by ``take``, which releases the reference even if the selection differs.
+    """
+
     def __init__(self, mf, scf_data, scf_data_pullback):
         self.mf = mf
         self.scf_data = scf_data
@@ -826,6 +934,7 @@ class SelectionResponse:
         return numpy.array_equal(reference.mol.atom_coords(), self.mf.mol.atom_coords())
 
     def prepare(self, static):
+        """Rebuild the shared orbitals and their pullback for a fixed plan."""
         from . import domain_mp2
         self.reset()
         with resource_profile.section('dlno.domain.common_prepare'):
@@ -846,19 +955,22 @@ class SelectionResponse:
                 self.mf, self.scf_data, has_aux=True)
             parents, products = auxiliary
             jax.block_until_ready((common, products))
-            # Capture this pullback, not the receipt: take() releases its owner.
+            # Keep the SCF pullback alive after take() releases self.mf.
             data_pullback = self.scf_data_pullback
+
             def common_pullback(common_bar):
                 direct, data_bar = construction_pullback(common_bar)
                 if data_pullback is None:
                     return direct, data_bar
                 via_data, = data_pullback(data_bar)
                 return (jax.tree_util.tree_map(add_cotangent, direct, via_data),)
+
             self.common, self.common_pullback = common, common_pullback
             self.products_preparation = _cached_weak_screen_products(common, products)
         return common, parents, products
 
     def complete_weak(self, static, strong, prepared_endpoints, pair_response=None):
+        """Apply endpoint pullbacks and retain the weak result for the driver."""
         from .weak_pairs import weak_pair_indices, weak_pair_energy_and_grad
         selected = replace(static, strong_mask=strong)
         pairs = tuple(weak_pair_indices(selected))
@@ -887,7 +999,9 @@ class SelectionResponse:
         return result
 
 
-# Retain only the last energy preparation, with weak references to its owners.
+# Reuse between selection and energy evaluation
+
+# Weak references let either owner release the last numerical preparation.
 _latest = None
 _STANDARD_OPERATOR_MODULES = frozenset((
     'pyscf.scf.hf', 'pyscfad.scf.hf', 'pyscf.df.df', 'pyscfad.df.df',
@@ -921,6 +1035,11 @@ def _source_state(source):
 
 
 def _state(mf, static):
+    """Fingerprint inputs to the orbital and weak-pair preparation.
+
+    Hash small numerical data and track the identity and lifetime of large
+    integral sources and operators. An unsupported input disables reuse.
+    """
     from ._checkpoint import scientific_digest
     fitting = mf.with_df
     if getattr(mf, '_sgx_backend', None) is not None:
@@ -1004,9 +1123,8 @@ def remember(mf, static, common, *, verify_stationary=False):
     except (TypeError, ValueError, OSError, RestartSerializationError):
         return
     if verify_stationary and common.boys_coeff.shape[1] > 1:
-        # Supplied targets can pass a loose stationarity tolerance yet still
-        # move on legacy replay. Certify the actual replay frame with existing
-        # S/F; supplied targets still pay for only their one required refinement.
+        # Supplied targets may still move when refined. Check the replay
+        # frame with the existing overlap and Fock matrices before reuse.
         from .localization import _rebuild_boys_targets
         try:
             refined = _rebuild_boys_targets(
@@ -1020,12 +1138,14 @@ def remember(mf, static, common, *, verify_stationary=False):
     pairs = tuple(weak_pair_indices(static))
     weak = sum((weak_pair_weight(static, left, right)
                 * static.weak_pair_energy[left, right] for left, right in pairs), 0.)
+
     # Copies detach supplied target frames and NumPy-backed reference arrays.
     # Read-only leaves prevent accidental in-place mutation between calls.
     def snapshot(value):
         result = numpy.array(jax.device_get(value), copy=True)
         result.flags.writeable = False
         return result
+
     common = jax.tree_util.tree_map(snapshot, common)
     _latest = _Preparation(*owners, digest, sources, common, (pairs, weak))
 

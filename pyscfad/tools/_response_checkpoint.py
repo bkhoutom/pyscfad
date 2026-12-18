@@ -13,6 +13,15 @@ import numpy as np
 _active = ContextVar('pyscfad_response_checkpoint', default=None)
 
 
+def corruption_error(manager, message):
+    """Construct the active manager's error, preserving older STC checkpoints."""
+    error = getattr(manager, 'corruption_error', None)
+    if error is None:
+        from pyscfad.dlno_stc._restart import RestartCorruptionError
+        error = RestartCorruptionError
+    return error(message)
+
+
 def tag_solver(solver):
     tagged = partial(solver)
     tagged._scf_response_checkpoint = True
@@ -60,15 +69,14 @@ class LambdaCheckpoint:
         self.iterations = 0
 
     def _load(self, stage, b):
-        from pyscfad.dlno_stc._restart import RestartCorruptionError
         record = self.manager.load_record(stage)
         if record is None:
             return None
         value = np.asarray(record.scalars['lambda'])
         if value.shape != b.shape or value.dtype != b.dtype or not np.isfinite(value).all():
-            raise RestartCorruptionError('invalid saved SCF lambda shape, dtype or values')
+            raise corruption_error(self.manager, 'invalid saved SCF lambda shape, dtype or values')
         if record.scalars.get('schema') != 1:
-            raise RestartCorruptionError('unsupported saved SCF lambda schema')
+            raise corruption_error(self.manager, 'unsupported saved SCF lambda schema')
         self.cycles = int(record.scalars['cycles'])
         self.iterations = int(record.scalars.get('iterations', 0))
         return value
@@ -156,7 +164,9 @@ def contraction(name, inputs, compute):
     manager = _active.get()
     if manager is None:
         return compute(), False
-    from pyscfad.dlno_stc._restart import scientific_digest
+    scientific_digest = getattr(manager, 'scientific_digest', None)
+    if scientific_digest is None:
+        from pyscfad.dlno_stc._restart import scientific_digest
     identity = scientific_digest(inputs)
     stage = 'scf-force-' + name
     saved = manager.load_record(stage, key=identity)

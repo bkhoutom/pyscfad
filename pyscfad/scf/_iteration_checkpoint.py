@@ -16,8 +16,8 @@ class NativeSCFCheckpoint:
         if (saved.scalars.get('schema') != 1 or dm.shape != (self.mol.nao, self.mol.nao)
                 or dm.dtype.kind != 'f' or not np.isfinite(dm).all()
                 or not np.allclose(dm, dm.T, atol=1e-12, rtol=0)):
-            from pyscfad.dlno_stc._restart import RestartCorruptionError
-            raise RestartCorruptionError(f'invalid saved {source} SCF density')
+            from pyscfad.tools._response_checkpoint import corruption_error
+            raise corruption_error(checkpoint, f'invalid saved {source} SCF density')
         lib.logger.info(self, 'Restored %s SCF density; continuing with fresh DIIS', source)
         return dm
 

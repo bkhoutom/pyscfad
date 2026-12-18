@@ -14,12 +14,13 @@ PySCF with Auto-differentiation
 DLNO calculations
 -----------------
 
-The `dlno-release` branch uses `pyscfad.dlno_stc` for domain MP2,
-DLNO-CCSD and DLNO-CCSD(T) energies and nuclear gradients. The solvers
-default to deterministic evaluation.
+Use `pyscfad.dlno` for deterministic domain MP2, DLNO-CCSD and
+DLNO-CCSD(T) energies and nuclear gradients. Existing research inputs can
+continue using the separate `pyscfad.dlno_stc` package.
 
-* [User guide and solver controls](pyscfad/dlno_stc/README.md)
-* [Water-cluster examples](examples/dlno_stc/README_water_16.md)
+* [Deterministic calculations and tests](pyscfad/dlno/README.md)
+* [Research solver controls](pyscfad/dlno_stc/README.md)
+* [Research water-cluster examples](examples/dlno_stc/README_water_16.md)
 * [Smooth LIS frames, Laplace triples and response](doc/source/user_guide/smooth_lis_triples.md)
 * [Density fitting and SCF response](README_SERIAL_DF_SCF.md)
 

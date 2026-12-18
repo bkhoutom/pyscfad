@@ -1,0 +1,97 @@
+"""Serial progress and restart identities for deterministic DLNO-CCSD(T).
+
+Save accumulated, completed host contributions. Native replay records and
+pullback closures are consumed before this boundary and are never serialized.
+"""
+from dataclasses import asdict
+
+from ._ccsd_restart_reference import (CCReferenceManager, resume_selections,
+                                     save_reference, validate_reference)
+from ._workflow import run_payload
+from ._df_basis import basis_kwargs
+
+
+def open_checkpoint(state, static, groups, *, checkpoint_dir, resume, options):
+    if checkpoint_dir is None:
+        if resume:
+            raise ValueError('resume=True requires checkpoint_dir')
+        return None
+    from pyscfad.lno.ccsd import RCCSD
+    # Workspace changes only execution, so compatible completed domains remain
+    # reusable across omitted, default, and explicitly enlarged workspace caps.
+    options = options.copy()
+    # Omit disabled NAF for compatibility with historical uncompressed runs.
+    if state.get('mp2_aux_svd_tol'):
+        options['mp2_aux_svd_tol'] = state['mp2_aux_svd_tol']
+    if options.get('triples_controls') is not None:
+        options['triples_controls'] = options['triples_controls'].copy()
+        options['triples_controls'].pop('workspace_gib', None)
+    if resume:
+        # Validate the regenerated settings/labels, then identify this run
+        # using its original numerical frame and quadrature. Regenerated BP
+        # intermediates and roundoff must not change the checkpoint digest.
+        static = resume_selections(checkpoint_dir, static)
+    from . import _native_w
+    if static.lis_static.matrix_kind == 'V':
+        from ._v_matrices import matrix_kernel_version as native_version
+    else:
+        native_version = _native_w.matrix_kernel_version
+    payload = dict(reference=run_payload(state['mf'], static.mp2_static.frozen,
+                                         driver='dlno-global-hf-cc-v1',
+                                         **basis_kwargs(state.get('correlation_auxbasis'))),
+                   canonical={name: getattr(state['mf'], name)
+                              for name in ('mo_coeff', 'mo_energy', 'mo_occ', 'e_tot')},
+                   native_version=native_version,
+                   cc_convergence=(RCCSD.conv_tol, RCCSD.conv_tol_normt, RCCSD.max_cycle),
+                   controls=static.controls_identity, options=options, groups=groups,
+                   cc_selection_schema=static.schema_version,
+                   boys_grouping=static.mp2_static.boys_grouping,
+                   physical_groups=static.mp2_static.physical_groups)
+    if static.baseline_kind != 'domain':
+        payload['baseline_kind'] = static.baseline_kind
+        payload['global_mp2_version'] = _native_w.matrix_kernel_version
+    if options.get('triples_controls') is not None:
+        from . import _native_triples
+        payload['native_triples_version'] = _native_triples.TRIPLES_VERSION
+    manager = CCReferenceManager(checkpoint_dir, resume=resume,
+                                 method='dlno-ccsd', scientific_payload=payload)
+    try:
+        if resume:
+            manager.bind_static(static)
+            if manager.load_static(expected_type=type(static)) is None:
+                raise FileNotFoundError('CC checkpoint has no saved LIS selections')
+            manager.reference_report = validate_reference(manager, state, static)
+        else:
+            manager.save_static(static)
+            save_reference(manager, state)
+    except Exception:
+        manager.close()
+        raise
+    return manager
+
+
+def restore_progress(manager, state, *, with_grad):
+    if manager is None or not manager.resume:
+        return 0, False, []
+    templates = {name: state[name] for name in ('mf_bar', 'common_bar')} if with_grad else {}
+    record = manager.load_record('cc-progress', templates=templates)
+    if record is None:
+        return 0, False, []
+    from .ccsd import FragmentComponents
+    for name in ('energy', 'variance', 'baseline_energy', 'weak_energy'):
+        state[name] = record.scalars[name]
+    if with_grad:
+        state.update(record.trees)
+    return (int(record.scalars['next_group']), bool(record.scalars['weak_done']),
+            [FragmentComponents(**item) for item in record.scalars['fragments']])
+
+
+def save_progress(manager, state, records, next_group, weak_done, *, with_grad):
+    if manager is None:
+        return
+    scalars = {name: float(state.get(name, 0.))
+               for name in ('energy', 'variance', 'baseline_energy', 'weak_energy')}
+    scalars.update(next_group=int(next_group), weak_done=bool(weak_done),
+                   fragments=[asdict(item) for item in records])
+    trees = {name: state[name] for name in ('mf_bar', 'common_bar')} if with_grad else {}
+    manager.save_record('cc-progress', scalars=scalars, trees=trees)

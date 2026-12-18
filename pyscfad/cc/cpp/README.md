@@ -247,42 +247,11 @@ Directional derivative, reference contraction, layout and threading checks are
 in `test_native_integral_pullback.py`. The full DLNO energy/gradient regression
 also forbids legacy CC library calls and checks that both C++ pullbacks ran.
 
-## Deterministic W
+## Shared extension
 
-`deterministic_w.cpp` implements selected MP2 W and its delayed input adjoint
-without Armadillo. Column-major matrix views carry leading dimensions and
-retain the existing virtual-eigenbasis propagation and occupied-partner tiles.
-GEMMs use the shared SciPy pointer, with `parallel_gemm` outside worker regions
-and serial GEMM within them. The adapter `dlno_stc/_native_w.py` obtains the
-symmetric spectra through SciPy LAPACK, scopes thread counts, and preserves
-the existing matrix result/replay contract. It keeps no factors or amplitudes
-in ordinary delayed replays. Sequential W explicitly retains its call-local
-amplitudes and Grams until the occupied projection is consumed. Its delayed
-reverse rebuilds them once, projects both amplitude and Gram legs, and returns
-the summed occupied-rotation seed to the fixed-rank selection VJP. The resulting
-occupied-W seed joins the direct seed before the single factor/propagator
-reverse. Temporary target tensors are released as consumed; only the small
-rotation and selection tape survive the forward CC solve.
-Sequential D uses the same projection with `spin(T)` in place of the bare
-integral Gram. Its reverse adds both density-factor cotangents to the full-ED
-amplitudes, while the MP2 energy retains its separate bare-integral leg.
-D density seeding therefore requires no extra bare-integral Gram build.
-
-## Deterministic MP2/D and MRCC triples
-
-The W propagator also supplies scalar MP2 without constructing W outputs and
-D matrices with both amplitude legs differentiated. Scalar target batching
-bounds amplitude storage; matrix-exponential pullbacks include degenerate
-and off-diagonal Fock response.
-
-`triples.cpp` and `triples_dressing.cpp` retain the bounded occupied-block MRCC
-algorithm, shared dressing graph and grouped adjoints. `dense_matrix.h` owns
-column-major buffers and strict borrowed views; transpose descriptors go
-directly to the same SciPy LP64 GEMM pointer used by CCSD. Symmetric eigensolves
-use SciPy LAPACK. The Python adapter scopes serial BLAS around native calls,
-while C++ owns OpenMP parallelism and preserves the caller's dynamic policy.
-There is no Armadillo header, link dependency or runtime loader on this path.
-
-The stochastic legacy extension remains separate. Deterministic checkpoint
-identities preserve mathematically compatible completed contributions; replay
-objects remain local to their provider and are never checkpointed.
+The [CMake target](CMakeLists.txt) builds the CCSD kernels and the
+[deterministic DLNO kernels](../../dlno/cpp/README.md) into a single
+`pyscfad.cc._ccsd_kernels` extension. The DLNO sources use `tensor.h`
+and `dense_matrix.h` from this directory. The Python bindings are
+registered together in `kernels.cpp`. Keep both source directories
+available when configuring CMake from this directory.

@@ -56,7 +56,8 @@ exclude = ["examples", "*test*"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-"pyscfad.cc" = ["cpp/*.cpp", "cpp/*.h", "cpp/*.inc", "cpp/CMakeLists.txt", "cpp/README.md"]
+"pyscfad.cc" = ["cpp/*.cpp", "cpp/*.h", "cpp/CMakeLists.txt", "cpp/README.md"]
+"pyscfad.dlno" = ["cpp/*.cpp", "cpp/*.h", "cpp/*.inc", "cpp/README.md"]
 "pyscfad.geomopt" = ["log.ini"]
 "pyscfad.xtb.basis" = ["gfn1.dat"]
 "pyscfad.xtb.data" = ["gfn1-xtb.toml"]

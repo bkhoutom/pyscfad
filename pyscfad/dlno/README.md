@@ -2,7 +2,8 @@
 
 Use `pyscfad.dlno` for domain MP2 and `pyscfad.dlno.ccsd` for DLNO-CCSD
 and DLNO-CCSD(T). Both use Boys-localized occupied orbitals. The CPU
-implementation uses the same C++17 extension as `pyscfad.cc`. Follow the
+implementation builds the [DLNO kernels](cpp/README.md) into the same
+C++17 extension as `pyscfad.cc`. Follow the
 [build instructions](../../README.md#building-this-checkout) in the source tree.
 Serial calculations require neither MPI nor a stochastic solver.
 

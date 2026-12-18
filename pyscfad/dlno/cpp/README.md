@@ -35,21 +35,26 @@ extended domain. The MP2 energy retains its separate bare-integral term.
 
 ## Triples
 
-The two triples translation units share the layout in
-[triples_prepared.h](triples_prepared.h). The included files implement
-individual stages within those translation units.
+For the [half-Laplace partition](../../../doc/source/user_guide/smooth_lis_triples.md),
+each external occupied or virtual index carries its factor at half the
+quadrature time. Internal contraction indices stay bare. The selected
+occupied index carries `U^T O` with `O = exp[(t/2)(F_oo - mu I)]`.
 
-* [triples_types.h](triples_types.h) defines the contraction data and workspace.
-  [triples_deterministic.inc](triples_deterministic.inc) and
-  [triples_quadrature.inc](triples_quadrature.inc) implement occupied-block
-  contractions, spin combinations and their derivatives.
-* [triples_streaming.inc](triples_streaming.inc) processes bounded batches.
-  It includes [triples_one_permutation.inc](triples_one_permutation.inc) for
-  the connected numerator and [triples_grouped_adjoint.inc](triples_grouped_adjoint.inc)
-  for the reverse contractions.
-* [triples_stable.inc](triples_stable.inc) and [triples_graph.inc](triples_graph.inc)
-  implement dressing, sharing intermediate transforms and accumulating their
-  derivatives.
+1. [triples_prepared.h](triples_prepared.h) defines the 26 tensor slots,
+   their C-order shapes and the selected axes. The eight base slots share
+   six sources because both connected terms use the same doubles amplitudes.
+2. In [ccsd_t_dressing.cpp](ccsd_t_dressing.cpp), `StableDressing` shares
+   intermediate axis transforms. Its pullback reuses retained parents when
+   they fit the cache budget and otherwise reconstructs them.
+3. In [ccsd_t.cpp](ccsd_t.cpp), `evaluate_point` visits occupied blocks
+   `(s,j,k)` with `k <= j`. For each block, `build_connected` forms the six
+   pair permutations of the connected numerator W. The spin sum gives
+   K = A W. The disconnected term L/2 comes directly from singles slices.
+   The block contributes `f <K, W + L/2>` with
+   `f = -weight * (2 - delta_jk) / 3`.
+4. The reverse pass uses `A (2 f W + f L/2)` for the connected derivative.
+   `plan_adjoint` groups updates by destination slice. Only the current
+   occupied batch keeps virtual cubes, each of size `nv**3`.
 
 The dressing code uses column-major buffers and borrowed views from
 [dense_matrix.h](../../cc/cpp/dense_matrix.h). Both stages use the same
@@ -63,6 +68,6 @@ from the repository root. The CMake entry point remains `pyscfad/cc/cpp`.
 When rebuilding manually, keep both source directories in the package tree.
 The deterministic extension requires no Armadillo library.
 
-The Python binding names and checkpoint identifiers stay the same across
-the source move. Completed contributions can be restored after the usual
-compatibility checks. Temporary replay objects remain local to their provider.
+The Python binding names and checkpoint identifiers remain stable. Completed
+contributions can be restored after the usual compatibility checks.
+Temporary replay objects remain local to their provider.

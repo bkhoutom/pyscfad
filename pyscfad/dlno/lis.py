@@ -71,6 +71,8 @@ class LISSelections:
     fragments: tuple[FragmentLISSelection, ...]
     smooth_frames: object = None
     triples_grid: object = None
+    # Older checkpoints omitted W and independent selection. The public
+    # builder always passes the resolved settings for a new calculation.
     sequential_virtual: bool = False
     scale_lis_by_target_count: bool = False
     matrix_kind: str = 'W'

@@ -34,7 +34,8 @@ from . import domain_mp2, lis_densities, scf_response
 from ._memory import memory_calculation, release_memory as _release_memory
 from ._mp2_triples_quadrature import build_mp2_grid, build_triples_grid, resolve_mp2_grid
 from ._selection import (
-    _cc_groups, build_domain_groups, physical_fragments_in_group as _group_cc_fragments,
+    DEFAULT_MP2_NAF_TOL, _cc_groups, build_domain_groups,
+    physical_fragments_in_group as _group_cc_fragments,
 )
 from ._solver_inputs import (
     normalize_matrix_controls, normalize_mp2_controls, normalize_triples_controls,
@@ -82,6 +83,8 @@ class CCSDSelections:
     mp2_grid: tuple | None = None
     mp2_grid_diagnostics: dict | None = None
     baseline_kind: str = 'domain'
+    # Unset for a deferred plan or legacy record. Zero explicitly disables NAF.
+    mp2_aux_svd_tol: float | None = None
 
     @property
     def mp2_static(self):
@@ -279,8 +282,8 @@ def build_static_selections(mf, mp2_static, *, lno_thresh_occ=None, lno_thresh_v
                             baseline_controls=None, matrix_controls=None, mp2_grid=None,
                             internal_rank_threshold=1e-6, merge_identical=True,
                             triples_laplace_points=4,
-                            correlation_auxbasis=None, sequential_virtual=False,
-                            scale_lis_by_target_count=False, matrix_kind='W',
+                            correlation_auxbasis=None, sequential_virtual=None,
+                            scale_lis_by_target_count=False, matrix_kind='D',
                             baseline_kind='domain'):
     """Set up fragment LIS selection from a converged mean field and Boys domains.
 
@@ -290,10 +293,10 @@ def build_static_selections(mf, mp2_static, *, lno_thresh_occ=None, lno_thresh_v
     once at the reference geometry.
 
     Selection matrices
-        ``matrix_kind='W'`` (default) uses energy-weighted matrices. Half the
-        sum of the occupied and virtual traces gives the domain MP2 energy.
-        ``'D'`` uses MP2 amplitude densities and contracts the amplitudes with
-        bare integrals for the energy. D and W require different cutoff scales.
+        ``matrix_kind='D'`` (default) uses MP2 amplitude densities and contracts
+        the amplitudes with bare integrals for the energy. ``'W'`` uses
+        energy-weighted matrices. Half the sum of their occupied and virtual
+        traces gives the domain MP2 energy. D and W require different cutoff scales.
 
         ``'V'`` uses direct Coulomb Gram matrices without amplitudes, exchange
         or denominators. The occupied Gram has unit weight and the virtual
@@ -309,8 +312,9 @@ def build_static_selections(mf, mp2_static, *, lno_thresh_occ=None, lno_thresh_v
         always retained. ``scale_lis_by_target_count=True`` multiplies both
         thresholds by the fragment's original number of targets.
 
-        With ``sequential_virtual=True``, D and W select the occupied space
-        first. Its projector acts on both amplitudes for D and on the
+        D and W default to ``sequential_virtual=True``. V requires independent
+        selection. Sequential selection chooses the occupied space first.
+        Its projector acts on both amplitudes for D and on the
         amplitude and integral for W when forming the virtual matrix.
         The occupied matrix and full-ED MP2 energy stay unchanged. Gradients
         include the projector response at fixed rank.
@@ -335,6 +339,8 @@ def build_static_selections(mf, mp2_static, *, lno_thresh_occ=None, lno_thresh_v
     if matrix_kind not in ('D', 'W', 'V'):
         raise ValueError("matrix_kind must be 'D', 'W' or 'V'")
     _validate_baseline(baseline_kind, matrix_kind, baseline_controls)
+    if sequential_virtual is None:
+        sequential_virtual = matrix_kind != 'V'
     if not isinstance(sequential_virtual, bool):
         raise TypeError('sequential_virtual must be a bool')
     if sequential_virtual and matrix_kind not in ('W', 'D'):
@@ -382,13 +388,26 @@ def build_static_selections(mf, mp2_static, *, lno_thresh_occ=None, lno_thresh_v
     )
 
 
+def _mp2_aux_cutoff(static, requested):
+    """Inherit a fixed ED cutoff. Explicit None and zero both disable compression."""
+    saved = static.mp2_aux_svd_tol
+    if requested is ...:
+        return DEFAULT_MP2_NAF_TOL if saved is None else saved
+    cutoff = normalize_tolerance(requested, name='mp2_aux_svd_tol') or 0.
+    if saved is not None and cutoff != saved:
+        raise ValueError('mp2_aux_svd_tol differs from the saved selection. '
+                         'Rebuild the selection to change the auxiliary cutoff.')
+    return cutoff
+
+
 def materialize_static_selections(mf, static, *, baseline_controls=None, matrix_controls=None,
-                                  mp2_aux_svd_tol=1e-3, correlation_auxbasis=None,
+                                  mp2_aux_svd_tol=..., correlation_auxbasis=None,
                                   merge_identical=True):
     """Resolve reference ED/LIS labels, smooth anchors and quadratures for replay.
 
-    Use a converged reference MF and the same controls, ED auxiliary compression
-    and correlation fit as the subsequent energy or gradient calls. This builds
+    Use a converged reference MF and the same controls and correlation fit
+    as the subsequent energy or gradient calls. The selection records the ED
+    auxiliary cutoff (default 1e-3, zero or None disables it). This builds
     the selection matrices and available fragment MP2 proxies without solving
     CCSD or (T). Displaced calculations rebuild the continuous orbitals from
     the reference labels. A completed selection is returned unchanged.
@@ -398,11 +417,15 @@ def materialize_static_selections(mf, static, *, baseline_controls=None, matrix_
         raise TypeError('DLNO CC selection materialization requires a concrete reference MF')
     correlation_auxbasis = selection_auxbasis(mf, correlation_auxbasis)
     validate_selection_basis(mf, static, correlation_auxbasis)
+    if mp2_aux_svd_tol is ...:
+        mp2_aux_svd_tol = getattr(mf, '_dlno_mp2_aux_svd_tol', ...)
+    cutoff = _mp2_aux_cutoff(static, mp2_aux_svd_tol)
     domains = static.mp2_static
     if static.selection_options is None and not domains.ed_selection_pending:
         return static
+    static = replace(static, mp2_aux_svd_tol=cutoff)
     state = domain_mp2._initialize(mf, domains, baseline, with_grad=False,
-                                   mp2_aux_svd_tol=mp2_aux_svd_tol,
+                                   mp2_aux_svd_tol=cutoff,
                                    **basis_kwargs(correlation_auxbasis))
     if static.selection_options is None:
         from .domain_orbitals import materialize_domain_selections
@@ -441,7 +464,7 @@ def load_static_selections(checkpoint_dir, mol, *, domain_options=None,
 
     Geometry, elements, charge, spin and basis must match the checkpoint.
     Pass requested domain settings (e.g. frozen, preset, thresholds, boys_grouping,
-    lo_kwargs) and LIS settings (lno_thresh_occ, lno_thresh_vir,
+    lo_kwargs) and LIS settings (lno_thresh_occ, lno_thresh_vir, mp2_aux_svd_tol,
     internal_rank_threshold, triples_laplace_points) in the two mappings to
     validate them explicitly. Omitted options use the saved configuration.
     The calculation still validates SCF/DF/SGX, solver and implementation
@@ -1125,7 +1148,7 @@ def kernel(mf, static=None, *, baseline_controls=None, matrix_controls=None, mp2
            return_components=False, merge_identical=True, comm=None,
            checkpoint_dir=None, resume=False, parallel_scf_jk=True, vvvv_direct=False,
            cc_solver='deterministic', correlation_auxbasis=None,
-           lis_aux_svd_tol=None, mp2_aux_svd_tol=1e-3):
+           lis_aux_svd_tol=None, mp2_aux_svd_tol=...):
     """Return the DLNO-CCSD correlation energy in hartree.
 
     Supply a converged mean field ``mf`` and the ``static`` selections from
@@ -1143,8 +1166,9 @@ def kernel(mf, static=None, *, baseline_controls=None, matrix_controls=None, mp2
     Density fitting (DF) uses independent auxiliary compression in the ED
     and the LIS. For either threshold, ``None`` or zero disables compression.
 
-    * ``mp2_aux_svd_tol=1e-3`` compresses occupied-virtual DF factors for
-      domain MP2 and D/W/V selection. Global MP2 uses uncompressed factors.
+    * ``mp2_aux_svd_tol`` compresses occupied-virtual DF factors for domain
+      MP2 and D/W/V selection. Omit it to use the saved cutoff, or 1e-3 for
+      a new plan. Global MP2 uses uncompressed factors.
     * ``lis_aux_svd_tol=None`` leaves LIS factors uncompressed by default.
       A positive cutoff retains singular values with ``s**2 > tol``.
       Each fragment reports the result in ``auxiliary_compression``.
@@ -1182,9 +1206,10 @@ def kernel(mf, static=None, *, baseline_controls=None, matrix_controls=None, mp2
         if any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(mf)):
             raise TypeError('DLNO CC kernel is forward-only. Use value_and_grad')
         validate_selection_basis(mf, selected, correlation_auxbasis)
+        cutoff = _mp2_aux_cutoff(selected, mp2_aux_svd_tol)
         boys_options = _resume_boys_options(checkpoint_dir, mf, selected) if resume else {}
         state = domain_mp2._initialize(mf, selected.mp2_static, baseline, with_grad=False,
-                                       mp2_aux_svd_tol=mp2_aux_svd_tol,
+                                       mp2_aux_svd_tol=cutoff,
                                        **boys_options,
                                        **basis_kwargs(correlation_auxbasis))
         state['cc_triples_controls'] = triples
@@ -1216,7 +1241,7 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
                    checkpoint_dir=None, resume=False,
                    parallel_scf_jk=True, vvvv_direct=False,
                    cc_solver='deterministic', correlation_auxbasis=None,
-                   lis_aux_svd_tol=None, mp2_aux_svd_tol=1e-3):
+                   lis_aux_svd_tol=None, mp2_aux_svd_tol=...):
     """Return ``(energy, mol_bar)`` with the gradient in ``mol_bar.coords``.
 
     Energies are in hartree and coordinate gradients in hartree/bohr.
@@ -1227,7 +1252,8 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
     Build ``mol`` with only nuclear coordinates traced. ``build_mf(mol)``
     must return a converged mean field. Pass either saved ``static`` selections
     or a ``build_static(mf)`` callback. The callback receives a detached copy
-    of the SCF reference and inherits ``correlation_auxbasis``. The original
+    of the SCF reference and inherits ``correlation_auxbasis`` and any explicit
+    ``mp2_aux_svd_tol`` for materialization. The original
     SCF density fit stays unchanged. A serial restart can load saved
     selections when both arguments are omitted.
 
@@ -1251,10 +1277,12 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
     See ``README_SERIAL_DF_SCF.md`` for the use of prebuilt factors.
     """
     if resume and (comm is None or comm.Get_size() == 1):
-        from ._ccsd_checkpoint import prepare_resume
+        from ._ccsd_checkpoint import load_mp2_aux_cutoff, prepare_resume
         resume = prepare_resume(checkpoint_dir, resume)
         if resume and static is None and build_static is None:
             static = load_static_selections(checkpoint_dir, mol)
+        elif resume and build_static is not None and mp2_aux_svd_tol is ...:
+            mp2_aux_svd_tol = load_mp2_aux_cutoff(checkpoint_dir)
 
     def initialize():
         solver_options = _cc_solver_options(cc_solver, lis_aux_svd_tol)
@@ -1276,6 +1304,7 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
             (selected, scf_data, scf_data_pullback,
              prepared_domain) = domain_mp2._select_domain_reference(
                  mf, build_static, reuse_weak=not resume, scf_data=scf_data,
+                 mp2_aux_svd_tol=mp2_aux_svd_tol,
                  **basis_kwargs(correlation_auxbasis))
         if resume and checkpoint_dir is not None:
             from ._ccsd_checkpoint import resume_selections
@@ -1285,9 +1314,10 @@ def value_and_grad(mol, build_mf, static=None, *, baseline_controls=None, matrix
             prepared_domain = None
         validate_selection_basis(mf, selected, correlation_auxbasis)
         baseline, matrix = _validate_run(selected, baseline_controls, matrix_controls, mp2_grid)
+        cutoff = _mp2_aux_cutoff(selected, mp2_aux_svd_tol)
         boys_options = _resume_boys_options(checkpoint_dir, mf, selected) if resume else {}
         state = domain_mp2._initialize(mf, selected.mp2_static, baseline, with_grad=True,
-                                       mp2_aux_svd_tol=mp2_aux_svd_tol,
+                                       mp2_aux_svd_tol=cutoff,
                                        scf_pullback=scf_pullback, scf_data=scf_data,
                                        scf_data_pullback=scf_data_pullback,
                                        prepared_domain=prepared_domain,

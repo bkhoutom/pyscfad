@@ -22,6 +22,7 @@ from scipy.linalg.blas import get_blas_funcs
 from pyscfad import numpy as ad_np
 from pyscfad.lib._threading import dense_blas_threads
 from pyscfad.tools import resource_profile
+from ._selection import DEFAULT_MP2_NAF_TOL
 from ._solver_inputs import validate_full_result, validate_input_cotangents
 from .timings import response
 
@@ -481,9 +482,6 @@ def _matrix_pullback(residual, matrix_cotangent, *, xp=jnp):
 def make_compressor(tol, *, selection=None):
     """Make a fragment-local callback, optionally replaying a fixed selection."""
     return AuxiliaryCompressor(tol, selection=selection)
-
-
-DEFAULT_MP2_NAF_TOL = 1e-3
 
 
 def compress_ov(factors, tol=DEFAULT_MP2_NAF_TOL, *, with_grad=False, selection=None):

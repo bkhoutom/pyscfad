@@ -14,6 +14,8 @@ import jax
 import numpy
 
 _PAO_ORTH_THRESHOLD = 1e-6
+DEFAULT_BOYS_GROUPING = "atom_singleton"
+DEFAULT_MP2_NAF_TOL = 1e-3
 
 
 class _ThresholdPreset(NamedTuple):
@@ -22,7 +24,7 @@ class _ThresholdPreset(NamedTuple):
     lno_cutoffs: tuple[float, float]  # occupied, virtual
 
 
-# Only these four cutoffs vary. The ED MP2 auxiliary cutoff stays at 1e-3.
+# Only these four cutoffs vary across presets.
 _PRESETS = {
     "loose":  _ThresholdPreset(0.9999,  3e-5, (3e-5, 3e-6)),
     "normal": _ThresholdPreset(0.9999,  1e-5, (1e-5, 1e-6)),

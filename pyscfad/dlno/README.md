@@ -52,9 +52,16 @@ and use `dlno.kernel(mf, domains, controls={})` or
 ## Threshold presets
 
 Choose a preset once when building the domains. Names are case-insensitive.
-**Normal** is the default. The CCSD and CCSD(T) selection step inherits
-both LNO cutoffs from the domains. The preset leaves the localization,
-grouping, density matrix and sequential selection options unchanged.
+**Normal** is the default. All four presets use the same selection method
+unless explicitly overridden.
+
+* `boys_grouping="atom_singleton"` shares a domain among the Boys orbitals
+  assigned to an atom. Each orbital gets its own LIS and CC correction.
+* `matrix_kind="D"` builds the occupied and virtual MP2 amplitude densities.
+* `sequential_virtual=True` selects the occupied space first, then uses its
+  projector to build the virtual density.
+
+The CCSD and CCSD(T) selection step inherits both LNO cutoffs from the domains.
 
 | Meaning | Keyword | Loose | Normal | Tight | vTight |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -73,18 +80,15 @@ LNO cutoffs in the table apply to D densities. W and V use different
 eigenvalue scales. Choose cutoffs appropriate for the selected matrix.
 
 ```python
-domains = dlno.build_domain_selections(
-    mf, frozen=0, preset="Tight", boys_grouping="atom_singleton")
-plan = ccsd.build_static_selections(
-    mf, domains, matrix_kind="D", sequential_virtual=True)
+domains = dlno.build_domain_selections(mf, frozen=0, preset="Tight")
+plan = ccsd.build_static_selections(mf, domains)
 ```
 
 Pass a mapping such as `thresholds={"pair_energy": 5e-6}` to override an
 individual domain cutoff. A `BoysDomainThresholds` object supplies **all**
 domain cutoffs. Pass `lno_thresh_occ` or `lno_thresh_vir` to
 `build_static_selections` to override either LNO cutoff independently.
-Zero retains that entire space. Pass an explicit `mp2_aux_svd_tol` to
-materialization and evaluation consistently. Zero or `None` disables it.
+Zero retains that entire space.
 
 ### Archived inputs
 
@@ -94,8 +98,12 @@ respectively. The LNO aliases `thresh_occ` and `thresh_vir` still work.
 Conflicting values for two spellings raise an error. Checkpoints and
 dataclass operations such as `asdict` and `replace` retain the old field names.
 
-Calculations that omitted domain thresholds now use Normal. To reproduce
-the earlier D-density reference settings, specify the former values.
+Inputs that relied on the former selection defaults can specify
+`boys_grouping="singleton"` in `build_domain_selections` and
+`matrix_kind="W", sequential_virtual=False` in `build_static_selections`.
+Existing checkpoints retain their saved grouping, matrix and selection order.
+
+To reproduce the earlier D-density reference settings, specify the former values.
 
 ```python
 domains = dlno.build_domain_selections(
@@ -108,10 +116,17 @@ plan = ccsd.build_static_selections(
 
 ## Reusing selections and calculations
 
-* W selection and a domain MP2 baseline are the defaults. D selection also
-  supports sequential virtual selection. V requires a global MP2 baseline.
-  Keep the same correlation fitting basis and compression settings across
-  selection and evaluation.
+* D and W use sequential virtual selection by default. Pass
+  `sequential_virtual=False` for independent selection. V requires
+  `baseline_kind="global"` and automatically uses independent selection.
+  The default baseline for D and W is domain MP2.
+* Use the same `correlation_auxbasis` when building a CC plan, materializing
+  selections and evaluating energies or gradients. A `build_static` callback
+  inherits the fitting basis supplied to `value_and_grad`.
+* ED auxiliary compression defaults to `mp2_aux_svd_tol=1e-3`. Zero and
+  `None` disable compression. Materialized selections and CC checkpoints
+  retain the cutoff. Omit it on subsequent calls to reuse that value.
+  A conflicting cutoff requires rebuilding the selections.
 * For finite differences, resolve ranks, orbital anchors and quadratures
   once with `static = ccsd.materialize_static_selections(mf, select(mf))`.
   Pass `static` as the selection to both `kernel` and `value_and_grad`.
@@ -162,7 +177,6 @@ and reuse saved domain and local interacting space (LIS) selections.
 | Shared quadrature | `_mp2_triples_quadrature.py` fits the global MP2 grid and the separate fragment triples grids. |
 | Finite differences | `numerical_hessian.py` assembles a Hessian from analytical gradients. |
 
-The public drivers and checkpoint format are unchanged. Code importing
-internal modules directly must use the new paths. For example, the scalar
+Code importing internal modules directly must use the new paths. The scalar
 solver is now `domain_mp2.solve` and the density solver is
 `lis_densities.solve_matrices`.

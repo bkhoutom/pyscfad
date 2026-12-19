@@ -10,7 +10,7 @@ pullback closures are consumed before each checkpoint.
 """
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import asdict, fields, is_dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -21,7 +21,7 @@ import jax
 import numpy as np
 
 from . import _checkpoint as storage
-from .local_df import basis_kwargs
+from .local_df import basis_kwargs, normalize_tolerance
 
 
 ARRAY_ATOL = 1e-8
@@ -153,11 +153,38 @@ def _selection_check(current, saved, path='selection', numerical=False):
         raise storage.RestartMismatchError(f'{path}: fixed selection/settings differ')
 
 
-def resume_selections(checkpoint_dir, current):
-    """Use the saved labels, Boys anchors and grids before rebuilding a VJP."""
-    saved = _saved_static(checkpoint_dir, _manifest(checkpoint_dir))
-    _selection_check(current, saved)
+def _run_cutoff(manifest):
+    options = _mapping(_mapping(manifest['base_summary'])['options'])
+    node = options.get('mp2_aux_svd_tol')
+    # Disabled compression is omitted from the authenticated run options.
+    return 0. if node is None else storage._decode_value(node, None)
+
+
+def load_mp2_aux_cutoff(checkpoint_dir):
+    """Read the original cutoff before a restart callback selects orbitals."""
+    return _run_cutoff(_manifest(checkpoint_dir))
+
+
+def _with_run_cutoff(saved, manifest):
+    """Recover ED compression for deferred plans and pre-cutoff checkpoints."""
+    cutoff = _run_cutoff(manifest)
+    if saved.mp2_aux_svd_tol is None:
+        return replace(saved, mp2_aux_svd_tol=cutoff)
+    if saved.mp2_aux_svd_tol != cutoff:
+        raise storage.RestartMismatchError('saved mp2_aux_svd_tol differs from run options')
     return saved
+
+
+def resume_selections(checkpoint_dir, current, *, for_digest=False):
+    """Use the saved labels, Boys anchors and grids before rebuilding a VJP."""
+    manifest = _manifest(checkpoint_dir)
+    saved = _saved_static(checkpoint_dir, manifest)
+    configured = _with_run_cutoff(saved, manifest)
+    if current.mp2_aux_svd_tol is None:
+        current = replace(current, mp2_aux_svd_tol=configured.mp2_aux_svd_tol)
+    _selection_check(current, configured)
+    # The stored record must remain byte-compatible with its original digest.
+    return saved if for_digest else configured
 
 
 def prepare_resume(checkpoint_dir, resume):
@@ -355,6 +382,7 @@ def load_selections(checkpoint_dir, mol, *, domain_options=None, selection_optio
     from .ccsd import CCSDSelections, CC_SELECTIONS_SCHEMA_VERSION
     if not isinstance(saved, CCSDSelections) or saved.schema_version != CC_SELECTIONS_SCHEMA_VERSION:
         raise storage.RestartMismatchError('incompatible saved CC selection schema')
+    saved = _with_run_cutoff(saved, manifest)
     domain = saved.mp2_static
     domain_values = dict(frozen=domain.frozen, thresholds=domain.thresholds,
         lo_kwargs=domain.lo_kwargs or {}, boys_grouping=domain.boys_grouping,
@@ -405,6 +433,7 @@ def load_selections(checkpoint_dir, mol, *, domain_options=None, selection_optio
             points = counts.pop()
     selection_values = dict(thresh_occ=lis.thresh_occ, thresh_vir=lis.thresh_vir,
         lno_thresh_occ=lis.thresh_occ, lno_thresh_vir=lis.thresh_vir,
+        mp2_aux_svd_tol=saved.mp2_aux_svd_tol,
         matrix_kind=lis.matrix_kind, baseline_kind=saved.baseline_kind,
         sequential_virtual=lis.sequential_virtual,
         scale_lis_by_target_count=lis.scale_lis_by_target_count,
@@ -413,6 +442,8 @@ def load_selections(checkpoint_dir, mol, *, domain_options=None, selection_optio
     for name, value in (selection_options or {}).items():
         if name not in selection_values:
             raise ValueError(f'unsupported restart LIS option: {name}')
+        if name == 'mp2_aux_svd_tol':
+            value = normalize_tolerance(value, name=name) or 0.
         if storage.scientific_digest(value) != storage.scientific_digest(selection_values[name]):
             raise storage.RestartMismatchError(f'checkpoint LIS setting {name} differs')
     return saved
@@ -729,7 +760,7 @@ def open_checkpoint(state, static, groups, *, checkpoint_dir, resume, options):
         # Validate the regenerated settings/labels, then identify this run
         # using its original numerical frame and quadrature. Regenerated BP
         # intermediates and roundoff must not change the checkpoint digest.
-        static = resume_selections(checkpoint_dir, static)
+        static = resume_selections(checkpoint_dir, static, for_digest=True)
     from . import _native_mp2
     if static.lis_static.matrix_kind == 'V':
         from .lis_densities import V_MATRIX_KERNEL_VERSION as native_version

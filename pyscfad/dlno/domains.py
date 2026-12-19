@@ -32,7 +32,7 @@ from pyscfad.scf.hf import RHF
 from pyscfad.tools import resource_profile
 
 from ._selection import (
-    BoysDomainThresholds, DomainSelections, FragmentDomainSelection,
+    DEFAULT_BOYS_GROUPING, BoysDomainThresholds, DomainSelections, FragmentDomainSelection,
     _grouping_indices, _host_array, _normalize_boys_grouping, _resolve_thresholds,
     _validate_boys_target_groups,
 )
@@ -43,7 +43,7 @@ from .localization import _boys_atom_groups, _build_boys_targets, _resolve_boys_
 def build_domain_selections(
     mf, *, frozen, preset="Normal", thresholds=None, lo_kwargs=None, target_coeff=None,
     frag_lolist=None, pair_energy_model="multipole",
-    boys_grouping="singleton", correlation_auxbasis=None, full_domain=False,
+    boys_grouping=DEFAULT_BOYS_GROUPING, correlation_auxbasis=None, full_domain=False,
     mp2_laplace_points=6, mp2_grid=None, domain_link=False, atom_reference=None,
 ):
     """Select primary and extended domains for a converged DF-RHF reference.
@@ -68,7 +68,8 @@ def build_domain_selections(
             Each active occupied column must occur exactly once.
         pair_energy_model: Use multipole estimates, exact MP2 scores or
             treat all pairs as strong. Weak corrections use multipoles.
-        boys_grouping: How targets share their spaces. See below.
+        boys_grouping: How targets share their spaces. The default
+            ``"atom_singleton"`` shares each atom's domain across its targets.
         correlation_auxbasis: Auxiliary basis for correlation fitting.
         full_domain: Expand every domain to the whole molecule while
             preserving target labels and physical groups.

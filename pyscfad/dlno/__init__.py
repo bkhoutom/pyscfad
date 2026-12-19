@@ -3,8 +3,8 @@
 Importing this package does not import MPI or an external solver.
 """
 
-from ._selection import (BoysDomainThresholds, DomainGroup, DomainSelections,
-                         build_domain_groups)
+from ._selection import (DEFAULT_MP2_NAF_TOL, BoysDomainThresholds, DomainGroup,
+                         DomainSelections, build_domain_groups)
 from .domains import build_domain_selections
 
 __all__ = [
@@ -23,16 +23,16 @@ def materialize_domain_selections(mf, static, *, common=None):
 
 def kernel(mf, static=None, *, boys_grouping=None, frozen=None, domain_link=False, controls, comm=None,
            lo_kwargs=None, merge_identical=True, parallel_scf_jk=True,
-           correlation_auxbasis=None, mp2_aux_svd_tol=1e-3):
+           correlation_auxbasis=None, mp2_aux_svd_tol=DEFAULT_MP2_NAF_TOL):
     """Run domain or system correlation energy with an optional separate fit.
 
     ``correlation_auxbasis=None`` preserves the existing SCF fitting workflow.
     An explicit basis changes local correlation factors only; HF/Fock keep
     using ``mf.with_df`` and its existing storage policy.
     ``mp2_aux_svd_tol=1e-3`` compresses ED OV factors; ``None`` or zero disables it.
-    ``boys_grouping="system"`` selects one full-system fragment and uses the domain
-    executor. ``"atom"`` and ``"singleton"`` also select their fragments
-    automatically. Set ``domain_link=True`` to link occupied and virtual domains.
+    Automatic selection defaults to ``boys_grouping="atom_singleton"`` and
+    ``frozen=0``. Use ``"system"`` for one full-system fragment.
+    Set ``domain_link=True`` to link occupied and virtual domains.
     With ``static``, omit ``boys_grouping`` and use its saved
     settings. For explicit domain options use ``build_domain_selections``.
     """
@@ -48,7 +48,7 @@ def kernel(mf, static=None, *, boys_grouping=None, frozen=None, domain_link=Fals
 def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=None, domain_link=False,
                    controls, comm=None, include_hf=False, lo_kwargs=None, merge_identical=True,
                    build_static=None, parallel_scf_jk=True, correlation_auxbasis=None,
-                   mp2_aux_svd_tol=1e-3):
+                   mp2_aux_svd_tol=DEFAULT_MP2_NAF_TOL):
     """Run coordinate energy and gradient with one differentiated SCF.
 
     ``mp2_aux_svd_tol=1e-3`` includes the ED NAF subspace response at fixed rank;
@@ -57,8 +57,8 @@ def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=Non
     callback that selects them from the returned SCF reference. The callback
     inherits ``correlation_auxbasis``; standalone selection must use the same
     basis. ``None`` preserves the existing SCF fitting workflow.
-    Alternatively, explicit ``boys_grouping`` selects fragments automatically,
-    optionally using ``domain_link=True`` for occupied and virtual linking.
+    Without either, automatic selection defaults to ``boys_grouping="atom_singleton"``
+    and ``frozen=0``. Set ``domain_link=True`` for occupied and virtual linking.
     ``"system"`` uses one full-system fragment. Do not combine it with
     ``static`` or ``build_static``.
     """

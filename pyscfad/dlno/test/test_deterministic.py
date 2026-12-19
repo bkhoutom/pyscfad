@@ -43,12 +43,11 @@ def _check_calculation(directory):
         mf = build_mf(mol)
         domains = dlno.build_domain_selections(mf, frozen=0)
         assert not np.all(domains.strong_mask)
-        energy = mf.e_tot + dlno.kernel(mf, domains, controls={})
-        mp2, grad = dlno.value_and_grad(mol, build_mf, domains, controls={}, include_hf=True)
+        energy = mf.e_tot + dlno.kernel(mf, frozen=0, controls={})
+        mp2, grad = dlno.value_and_grad(mol, build_mf, frozen=0, controls={}, include_hf=True)
         check_result(energy, mp2, grad, -2.259073219614, .024068477582, .024068337861)
 
-        orbital = dlno.build_domain_selections(mf, frozen=0, boys_grouping='atom_singleton',
-                                                full_domain=True)
+        orbital = dlno.build_domain_selections(mf, frozen=0, full_domain=True)
         cases = [
             ('D', domains, -2.274287171160, .013037267271, .013037011521),
             ('V', domains, -2.274287231604, .013037232108, .013036945192),
@@ -84,6 +83,19 @@ def _check_calculation(directory):
                 with np.testing.assert_raises(RestartMismatchError):
                     ccsd.load_static_selections(directory, mol,
                                                 selection_options={'triples_laplace_points': 5})
+
+        def select(reference):
+            domains = dlno.build_domain_selections(reference, frozen=0)
+            plan = ccsd.build_static_selections(reference, domains)
+            return ccsd.materialize_static_selections(reference, plan)
+
+        # The callback must receive the run cutoff again when rebuilding a
+        # fixed selection for restart, even if the caller omits it on resume.
+        options = dict(build_static=select, checkpoint_dir=directory / 'callback')
+        e, g = ccsd.value_and_grad(mol, build_mf, mp2_aux_svd_tol=None, **options)
+        e2, g2 = ccsd.value_and_grad(mol, build_mf, resume=True, **options)
+        np.testing.assert_allclose(e, e2, rtol=0, atol=2e-9)
+        np.testing.assert_allclose(g.coords, g2.coords, rtol=0, atol=1e-9)
 
 
 if __name__ == '__main__':

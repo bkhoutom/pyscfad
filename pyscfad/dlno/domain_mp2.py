@@ -27,6 +27,7 @@ from ._memory import (
     check_domain_memory, memory_calculation, release_memory as _release_memory,
 )
 from ._selection import (
+    DEFAULT_BOYS_GROUPING, DEFAULT_MP2_NAF_TOL,
     DomainSelections, _validate_boys_target_groups as validate_boys_target_groups,
     build_domain_groups,
 )
@@ -115,7 +116,7 @@ def _validate_reference(mf, static, *, correlation_auxbasis=None):
 
 
 def _select_domain_reference(mf, build_static, *, reuse_weak=True,
-                             correlation_auxbasis=None,
+                             correlation_auxbasis=None, mp2_aux_svd_tol=...,
                              scf_data=None, scf_data_pullback=None):
     """Run discrete selection on a detached copy of the converged reference.
 
@@ -135,12 +136,14 @@ def _select_domain_reference(mf, build_static, *, reuse_weak=True,
         reference._dlno_scf_data = host_data
         reference._dlno_selection_response = prepared
         reference._dlno_correlation_auxbasis = correlation_auxbasis
+        reference._dlno_mp2_aux_svd_tol = mp2_aux_svd_tol
         try:
             return build_static(reference)
         finally:
             reference.__dict__.pop('_dlno_scf_data', None)
             reference.__dict__.pop('_dlno_selection_response', None)
             reference.__dict__.pop('_dlno_correlation_auxbasis', None)
+            reference.__dict__.pop('_dlno_mp2_aux_svd_tol', None)
 
     with resource_profile.section('dlno.domain.selection'):
         selected = stop_trace(select)(mf)
@@ -188,7 +191,7 @@ def _weak_energy(state, static, pairs):
 def _initialize(mf, static, controls, *, with_grad, scf_pullback=None,
                 scf_data=None, scf_data_pullback=None, prepared_domain=None,
                 correlation_auxbasis=None, stationary_boys=False, boys_reference_coeff=None,
-                mp2_aux_svd_tol=1e-3):
+                mp2_aux_svd_tol=DEFAULT_MP2_NAF_TOL):
     """Initialize the shared orbital data and accumulators.
 
     ``mf_bar`` collects the direct mean-field derivatives. ``common_bar``
@@ -592,7 +595,10 @@ def _select_grouping(static, boys_grouping, frozen, lo_kwargs=None, domain_link=
     return boys_grouping
 
 
-def _shared_grouping(static, boys_grouping, frozen, comm, lo_kwargs=None, domain_link=False):
+def _shared_grouping(static, boys_grouping, frozen, comm, lo_kwargs=None, domain_link=False,
+                     build_static=None):
+    if static is None and build_static is None and boys_grouping is None:
+        boys_grouping = DEFAULT_BOYS_GROUPING
     rank = 0 if comm is None else comm.Get_rank()
     selected = _root_call(
         comm, rank,
@@ -659,13 +665,13 @@ def _empty_reference(mf, frozen, *, with_grad, scf_pullback=None):
 @memory_calculation
 def kernel(mf, static=None, *, boys_grouping=None, frozen=None, domain_link=False,
            controls, comm=None, lo_kwargs=None, merge_identical=True,
-           parallel_scf_jk=True, correlation_auxbasis=None, mp2_aux_svd_tol=1e-3):
+           parallel_scf_jk=True, correlation_auxbasis=None, mp2_aux_svd_tol=DEFAULT_MP2_NAF_TOL):
     """Return the domain MP2 correlation energy in hartree on rank zero.
 
-    Supply a converged, density-fitted closed-shell reference. Pass saved
-    ``static`` selections or set ``boys_grouping`` to select domains from
-    ``mf``. The ``"system"`` grouping puts all active occupied targets in
-    one molecular domain. With saved selections, omit ``frozen``,
+    Supply a converged, density-fitted closed-shell reference. Without saved
+    ``static`` selections, domains are built from ``mf`` with
+    ``boys_grouping="atom_singleton"`` by default. The ``"system"`` grouping
+    puts all targets in one molecular domain. With saved selections, omit ``frozen``,
     ``lo_kwargs`` and ``domain_link``.
 
     Use ``controls={}`` for the saved Laplace grid and default solver
@@ -731,7 +737,8 @@ def kernel(mf, static=None, *, boys_grouping=None, frozen=None, domain_link=Fals
 def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=None,
                    domain_link=False, controls, comm=None, include_hf=False,
                    lo_kwargs=None, merge_identical=True, build_static=None,
-                   parallel_scf_jk=True, correlation_auxbasis=None, mp2_aux_svd_tol=1e-3):
+                   parallel_scf_jk=True, correlation_auxbasis=None,
+                   mp2_aux_svd_tol=DEFAULT_MP2_NAF_TOL):
     """Return ``(energy, mol_bar)`` on rank zero and ``None`` on workers.
 
     ``mol_bar.coords`` contains the nuclear gradient (hartree/bohr).
@@ -740,8 +747,9 @@ def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=Non
     of ``mol``. The local auxiliary fitting metric must be positive definite.
 
     ``build_mf(mol)`` supplies the converged reference for a single
-    differentiated SCF calculation. Choose one of ``static``,
-    ``boys_grouping`` or ``build_static(mf)``. The callback runs once on
+    differentiated SCF calculation. Without ``static`` or ``build_static``,
+    selection uses ``boys_grouping="atom_singleton"`` by default.
+    The ``build_static(mf)`` callback runs once on
     a detached, phase-fixed reference and returns ``DomainSelections``.
     It shares the AO overlap and Fock matrices with the gradient calculation
     and inherits ``correlation_auxbasis``.
@@ -769,7 +777,7 @@ def value_and_grad(mol, build_mf, static=None, *, boys_grouping=None, frozen=Non
     See ``README_SERIAL_DF_SCF.md`` for prebuilt factors.
     """
     boys_grouping = _shared_grouping(
-        static, boys_grouping, frozen, comm, lo_kwargs, domain_link)
+        static, boys_grouping, frozen, comm, lo_kwargs, domain_link, build_static)
     rank = 0 if comm is None else comm.Get_rank()
     controls = _root_call(
         comm, rank, lambda: normalize_mp2_controls(controls, defer_grid=True),

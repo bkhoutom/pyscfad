@@ -10,7 +10,7 @@ from pyscfad.dlno import _checkpoint, ccsd
 
 @pytest.fixture(scope="module")
 def mf():
-    mol = gto.Mole(atom="H 0 0 0; H 0 0 .75; H 0 0 6; H 0 0 6.75",
+    mol = gto.Mole(atom="O 0 0 0; H 0 .76 .59; H 0 -.76 .59",
                    basis="sto-3g", verbose=0)
     mol.build(trace_exp=False, trace_ctr_coeff=False)
     reference = scf.RHF(mol).density_fit()
@@ -54,14 +54,69 @@ def test_bp_aliases_share_one_value(new, old, value):
 ])
 def test_domain_preset_flows_into_cc_selection(mf, preset, bpedo, pair_energy, occ, vir):
     options = {} if preset is None else {"preset": preset}
-    domains = dlno.build_domain_selections(mf, frozen=0, **options)
+    domains = dlno.build_domain_selections(mf, frozen=1, **options)
     assert domains.thresholds == dlno.BoysDomainThresholds(
         bpcompo=.985, bppdo=.999, bpedo=bpedo, bppdv=.98, bpedv=.995,
         pair_energy=pair_energy)
-    # Rebuilding a selection record must retain both LNO cutoffs.
-    plan = ccsd.build_static_selections(mf, replace(domains), matrix_kind="D",
-                                        sequential_virtual=True)
+    plan = ccsd.build_static_selections(mf, replace(domains))
+    # All four valence targets share the water domain but keep separate LIS spaces.
+    assert domains.boys_grouping == "atom_singleton"
+    assert domains.physical_groups == ((0, 1, 2, 3),)
+    assert len(plan.fragments) == 4
+    assert plan.lis_static.matrix_kind == "D"
+    assert plan.lis_static.sequential_virtual is True
     assert (plan.lis_static.thresh_occ, plan.lis_static.thresh_vir) == (occ, vir)
+
+
+@pytest.mark.parametrize("kind, baseline", [("W", "domain"), ("V", "global")])
+def test_alternative_selections_survive_restart(mf, tmp_path, kind, baseline):
+    domains = dlno.build_domain_selections(mf, frozen=1, boys_grouping="singleton")
+    options = {"sequential_virtual": False} if kind == "W" else {}
+    plan = ccsd.build_static_selections(mf, domains, matrix_kind=kind,
+                                       baseline_kind=baseline, **options)
+    with closing(_checkpoint.RestartManager(
+            tmp_path, method="dlno-test", scientific_payload={})) as store:
+        store.save_static(plan)
+        restored = store.load_static()
+    assert restored.mp2_static.boys_grouping == "singleton"
+    assert restored.lis_static.matrix_kind == kind
+    assert restored.lis_static.sequential_virtual is False
+    if kind == "V":
+        with pytest.raises(NotImplementedError, match="sequential_virtual"):
+            ccsd.build_static_selections(mf, domains, matrix_kind="V",
+                                         baseline_kind="global", sequential_virtual=True)
+
+
+@pytest.mark.parametrize("cutoff, equivalent", [(None, 0), (2e-4, 2e-4)])
+def test_materialized_selection_keeps_auxiliary_cutoff(mf, tmp_path, cutoff, equivalent):
+    domains = dlno.build_domain_selections(mf, frozen=1)
+    plan = ccsd.build_static_selections(mf, domains)
+    fixed = ccsd.materialize_static_selections(mf, plan, mp2_aux_svd_tol=cutoff)
+    with closing(_checkpoint.RestartManager(
+            tmp_path, method="dlno-test", scientific_payload={})) as store:
+        store.save_static(fixed)
+        restored = store.load_static()
+    assert restored.mp2_aux_svd_tol == equivalent
+    assert ccsd.materialize_static_selections(mf, restored) is restored
+    assert ccsd.materialize_static_selections(mf, restored, mp2_aux_svd_tol=equivalent) is restored
+    with pytest.raises(ValueError, match="mp2_aux_svd_tol"):
+        ccsd.materialize_static_selections(mf, restored, mp2_aux_svd_tol=1e-3)
+    with pytest.raises(ValueError, match="mp2_aux_svd_tol"):
+        ccsd.kernel(mf, restored, mp2_aux_svd_tol=1e-3)
+
+
+def test_deferred_selection_restores_disabled_auxiliary_compression(mf, tmp_path):
+    domains = dlno.build_domain_selections(mf, frozen=1)
+    plan = ccsd.build_static_selections(mf, domains)
+    energy = ccsd.kernel(mf, plan, mp2_aux_svd_tol=None, checkpoint_dir=tmp_path)
+    saved = ccsd.load_static_selections(
+        tmp_path, mf.mol, selection_options={"mp2_aux_svd_tol": 0})
+    assert saved.lis_static.matrix_kind == "D"
+    assert saved.lis_static.sequential_virtual is True
+    assert ccsd.kernel(mf, plan, checkpoint_dir=tmp_path, resume=True) == pytest.approx(energy)
+    with pytest.raises(_checkpoint.RestartMismatchError, match="mp2_aux_svd_tol"):
+        ccsd.load_static_selections(
+            tmp_path, mf.mol, selection_options={"mp2_aux_svd_tol": 1e-3})
 
 
 def test_explicit_overrides_preserve_other_preset_values(mf):

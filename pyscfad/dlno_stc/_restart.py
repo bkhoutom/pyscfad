@@ -128,7 +128,9 @@ def _array_digest(array):
     digest = hashlib.sha256()
     digest.update(array.dtype.str.encode("ascii"))
     digest.update(_canonical_json(list(array.shape)).encode("ascii"))
-    digest.update(array.tobytes(order="C"))
+    # Hash the same canonical bytes without allocating another tensor-sized
+    # bytes object. Flattening also supports empty and scalar arrays.
+    digest.update(memoryview(array.reshape(-1)).cast("B"))
     return digest.hexdigest()
 
 
@@ -353,13 +355,14 @@ def _encode_value(value, writer=None, *, require_registered_dataclass=True):
         raise RestartSerializationError("JAX tracers cannot be checkpointed")
     if hasattr(value, "dtype") and hasattr(value, "shape"):
         array = _host_array(value)
-        descriptor = {
-            "dtype": array.dtype.str,
-            "shape": list(array.shape),
-            "sha256": _array_digest(array),
-        }
         if writer is not None:
             descriptor = writer.add(array)
+        else:
+            descriptor = {
+                "dtype": array.dtype.str,
+                "shape": list(array.shape),
+                "sha256": _array_digest(array),
+            }
         return {"kind": "array", **descriptor}
     raise RestartSerializationError(
         f"unsupported checkpoint value {type(value).__module__}."

@@ -75,15 +75,10 @@ stc_triples::triples_result triples_stream_kernel(const stc_triples::triples_pre
     const size_t block_bytes=cube*sizeof(double)*(gradient ? 2 : 1);
     // The caller combines its configurable workspace cap with available headroom.
     const size_t budget=workspace_limit;
-    // Preserve one worker under a zero advisory budget. All other allocations
-    // obey the available scratch/cache headroom and the hard 128-block cap.
-    const size_t cache_budget=budget>workspace ? budget-workspace : 0;
-    const size_t batch_size=std::min({requested_batch,blocks.size(),
-        std::max(size_t(1),cache_budget/std::max(size_t(1),block_bytes))});
-    const size_t scratch_budget=budget>batch_size*block_bytes ? budget-batch_size*block_bytes : 0;
-    int workers=int(std::min({size_t(omp_get_max_threads()),batch_size,
-        std::max(size_t(1),scratch_budget/std::max(size_t(1),workspace))}));
-    workers=std::max(1,workers);
+    const auto allocation=plan_workspace(budget,workspace,block_bytes,blocks.size(),
+        requested_batch,size_t(std::min(omp_get_max_threads(),omp_get_thread_limit())));
+    size_t batch_size=allocation.batch_size;
+    const int workers=int(allocation.workers);
     stc_triples::triples_result result{};
     result.workspace_budget_bytes=budget;
     result.right_profile_enabled=profile_right;
@@ -95,9 +90,7 @@ stc_triples::triples_result triples_stream_kernel(const stc_triples::triples_pre
     std::vector<double> energies(blocks.size()*points.size());
     std::vector<std::array<double,3>> worker_times(size_t(workers),{0.,0.,0.});
     std::vector<std::array<std::array<double,3>,4>> grouped_profiles{size_t(workers)};
-    std::vector<dense::Matrix> ket(batch_size),ket_bar(gradient ? batch_size : 0);
-    for(auto& value:ket) value.set_size(cube);
-    for(auto& value:ket_bar) value.set_size(cube);
+    std::vector<dense::Matrix> ket,ket_bar;
     triples_adjoint_plan plan;
     std::vector<size_t> calls(size_t(workers),0);
     double stage_start=0.,point_start=0.;
@@ -113,7 +106,17 @@ stc_triples::triples_result triples_stream_kernel(const stc_triples::triples_pre
         const size_t worker=size_t(omp_get_thread_num());
         auto& times=worker_times[worker];
         #pragma omp single
-        result.setup_threads=result.sampling_threads=omp_get_num_threads();
+        {
+            result.setup_threads=result.sampling_threads=omp_get_num_threads();
+            // Dynamic OpenMP teams can be smaller than requested. Allocate
+            // exactly one cache block for each worker that actually started.
+            batch_size=size_t(result.sampling_threads);
+            try {
+                ket.resize(batch_size);ket_bar.resize(gradient ? batch_size : 0);
+                for(auto& value:ket) value.set_size(cube);
+                for(auto& value:ket_bar) value.set_size(cube);
+            } catch(...) {record_failure();}
+        }
         #pragma omp for schedule(static,1)
         for(size_t z=0;z<zero_tasks.size();++z) std::fill_n(zero_tasks[z].data,zero_tasks[z].length,0.);
         triples_left_pack_forward(packed,banks[0]->tensors,nv);

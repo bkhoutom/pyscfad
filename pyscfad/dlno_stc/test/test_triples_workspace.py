@@ -35,20 +35,20 @@ def test_stochastic_workspace_is_rejected_instead_of_ignored():
 
 
 @pytest.mark.parametrize('with_grad', [False, True])
-def test_native_workspace_above_16_gib_preserves_energy_and_bars(with_grad):
+def test_native_workspace_above_64_gib_preserves_energy_and_bars(with_grad):
     engine = native.StableTriplesDressing(fixture(selected=2), full_external=True,
                                         mrcc_partition=True)
     prepared = engine.prepare(.37)
     default = native.triples_mrcc_point(prepared, with_grad=with_grad)
     larger = native.triples_mrcc_point(prepared, with_grad=with_grad,
-                                      workspace_limit_bytes=68719476736)
+                                      workspace_limit_bytes=128*1024**3)
     no, nv = prepared[0].shape
     ns = prepared[8].shape[0]
     # Only projected GV needs swapped pairs. T2O keeps both pair orders.
     elements = ns * nv**3 + 2 * no * (no + ns) * nv**2
     assert default['rank_four_packing_bytes'] == 8 * (1 + int(with_grad)) * elements
-    assert default['workspace_budget_bytes'] == 17179869184
-    assert larger['workspace_budget_bytes'] == 68719476736
+    assert default['workspace_budget_bytes'] == 64*1024**3
+    assert larger['workspace_budget_bytes'] == 128*1024**3
     np.testing.assert_allclose(larger['energy'], default['energy'], rtol=3e-12, atol=3e-13)
     if with_grad:
         for actual, expected in zip(larger['cotangents'], default['cotangents']):
@@ -62,7 +62,7 @@ def test_workspace_cap_and_headroom_reach_native_without_changing_result(monkeyp
     common = dict(with_grad=with_grad, max_memory=137438.953472)
     baseline, expected_bars = mrcc_triples.run_mrcc(inputs, np.array([.37]),
                                                  np.array([1.]), **common)
-    assert baseline[1]['workspace_budget_bytes'] == 17179869184
+    assert baseline[1]['workspace_budget_bytes'] == 64*1024**3
     for cap, total_mb, expected_budget in [(64., 137438.953472, 68719476736),
                                            (64., 10., 10000000),
                                            (1e-6, 2000., 1073)]:
@@ -85,6 +85,38 @@ def test_old_native_module_requires_rebuild(monkeypatch):
                              with_grad=False, max_memory=2000., workspace_gib=64.)
 
 
+@pytest.mark.parametrize('feature', ['TRIPLES_AUTOMATIC_WORKSPACE', 'TRIPLES_BATCH_PER_WORKER'])
+def test_old_allocation_module_requires_rebuild(monkeypatch, feature):
+    monkeypatch.delattr(native.cpp, feature, raising=False)
+    with pytest.raises(RuntimeError, match='Rebuild'):
+        mrcc_triples.run_mrcc(fixture(selected=2), [.37], [1.],
+                             with_grad=False, max_memory=2000.)
+
+
+@pytest.mark.parametrize('with_grad', [False, True])
+def test_automatic_allocation_preserves_energy_and_bars(with_grad):
+    inputs = fixture(selected=2)
+    no, nv = inputs[0].shape
+    scratch = (8*nv**3 + 6*no*nv**2 + 8*nv**2 + (no*nv if with_grad else 0))*8
+    block = nv**3*8*(2 if with_grad else 1)
+    engine = native.StableTriplesDressing(inputs, full_external=True, mrcc_partition=True)
+    prepared = engine.prepare(.37)
+    reference = native.triples_mrcc_point(prepared, with_grad=with_grad,
+                                         block_batch_size=1)
+    for budget in [0, scratch+block, 2*(scratch+block), 4*(scratch+block)]:
+        got = native.triples_mrcc_point(prepared, with_grad=with_grad,
+                                       workspace_limit_bytes=budget)
+        used = got['deterministic_workspace_bytes'] + got['numerator_cache_peak_bytes']
+        assert used <= max(budget, scratch+block)
+        assert got['occupied_block_batch_size'] == got['sampling_threads']
+        if budget <= scratch+block:
+            assert got['occupied_block_batch_size'] == got['sampling_threads'] == 1
+        np.testing.assert_allclose(got['energy'], reference['energy'], rtol=3e-12, atol=3e-13)
+        if with_grad:
+            for actual, expected in zip(got['cotangents'], reference['cotangents']):
+                np.testing.assert_allclose(actual, expected, rtol=3e-10, atol=3e-12)
+
+
 def test_solver_forwards_workspace_control(monkeypatch):
     monkeypatch.setattr(mrcc_triples, 'current_memory', lambda: (0., 0.))
     t1, t2, gv, go, gg, fov, foo, fvv, u = fixture(selected=2)
@@ -96,3 +128,26 @@ def test_solver_forwards_workspace_control(monkeypatch):
                                  t1=t1, t2=t2)
     assert np.isfinite(energy)
     assert diagnostics['workspace_budget_bytes'] == 68719476736
+
+
+def test_dynamic_team_caches_only_live_workers():
+    import ctypes
+    runtime = ctypes.CDLL(native.cpp.__file__)
+    runtime.omp_get_dynamic.restype = ctypes.c_int
+    runtime.omp_set_dynamic.argtypes = [ctypes.c_int]
+    previous = runtime.omp_get_dynamic()
+    inputs = fixture(selected=2)
+    engine = native.StableTriplesDressing(inputs, full_external=True, mrcc_partition=True)
+    prepared = engine.prepare(.37)
+    reference = native.triples_mrcc_point(prepared, with_grad=True, block_batch_size=1)
+    try:
+        runtime.omp_set_dynamic(1)
+        got = native.triples_mrcc_point(prepared, with_grad=True)
+        assert got['occupied_block_batch_size'] == got['sampling_threads']
+        assert got['numerator_cache_peak_bytes'] == got['sampling_threads']*inputs[0].shape[1]**3*16
+        assert runtime.omp_get_dynamic() == 1
+        np.testing.assert_allclose(got['energy'], reference['energy'], rtol=3e-12, atol=3e-13)
+        for actual, expected in zip(got['cotangents'], reference['cotangents']):
+            np.testing.assert_allclose(actual, expected, rtol=3e-10, atol=3e-12)
+    finally:
+        runtime.omp_set_dynamic(previous)

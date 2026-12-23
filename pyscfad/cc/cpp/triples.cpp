@@ -1,6 +1,7 @@
 // Deterministic MRCC triples; shared SciPy BLAS, no external matrix runtime.
 #include "triples_types.h"
 #include "triples_prepared.h"
+#include "triples_workspace.h"
 #include <pybind11/stl.h>
 #include <atomic>
 #include <cstdlib>
@@ -193,6 +194,8 @@ void bind_point(py::module_& module) {
     module.attr("TRIPLES_MRCC_PARTITION")=true;
     module.attr("TRIPLES_PROJECTED_GV_PACK")=true;
     module.attr("TRIPLES_CONFIGURABLE_WORKSPACE")=true;
+    module.attr("TRIPLES_AUTOMATIC_WORKSPACE")=true;
+    module.attr("TRIPLES_BATCH_PER_WORKER")=true;
     module.def("triples_mrcc_point",[](py::tuple values,double weight,bool with_grad,
             py::handle workspace_limit,py::handle block_batch_size,bool profile_grouped) {
         PreparedInput input(values);
@@ -224,7 +227,7 @@ void bind_point(py::module_& module) {
             ccsd_native::triples::triples_layout(input.value.no,input.value.nv,input.value.ns));
         return out;
     },py::arg("values"),py::arg("weight")=1.,py::kw_only(),py::arg("with_grad")=false,
-      py::arg("workspace_limit_bytes")=size_t(16)*1024*1024*1024,py::arg("block_batch_size")=128,
+      py::arg("workspace_limit_bytes")=size_t(64)*1024*1024*1024,py::arg("block_batch_size")=128,
       py::arg("profile_grouped")=false);
 
 }

@@ -271,8 +271,8 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
                             baseline_controls=None, matrix_controls=None, mp2_grid=None,
                             internal_rank_threshold=1e-6, merge_identical=True,
                             triples_laplace_points=4,
-                            correlation_auxbasis=None, sequential_virtual=False,
-                            scale_lis_by_target_count=False, matrix_kind='W',
+                            correlation_auxbasis=None, sequential_virtual=None,
+                            scale_lis_by_target_count=False, matrix_kind='D',
                             baseline_kind='domain'):
     """Record physical-fragment LIS cutoffs and controls for D, W or V selection.
 
@@ -282,20 +282,22 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
     The baseline defaults to deterministic; ``baseline_controls['mode'] =
     'stochastic'`` enables the scalar sampler, with ``energy_tolerance`` or
     explicit ``production_samples``. Matrix controls remain independent.
-    ``matrix_kind='V'`` requires this baseline and builds direct Coulomb Gram
-    matrices without amplitudes, denominators or exchange. V uses the existing
-    LIS cutoffs in Eh**2, with unit occupied and half-summed virtual Gram
-    normalization; it supplies no domain MP2 energy. V currently supports
+    ``matrix_kind='V'`` requires this baseline and builds closed-shell
+    Coulomb/exchange matrices (2*J*J - J*K), without amplitudes or denominators.
+    V uses the existing LIS cutoffs in Eh**2, with unit occupied and
+    half-summed virtual normalization; it supplies no domain MP2 energy. V supports
     deterministic construction only. D/W can also use the global baseline;
     their domain energies are then diagnostic only.
 
-    ``matrix_kind='W'`` is the default. ``'D'`` selects the MP2 amplitude-density
+    ``matrix_kind='D'`` is the default and selects the MP2 amplitude-density
     matrices and evaluates the domain MP2 scalar explicitly from amplitudes and
     bare integrals. Both providers return energy and densities together and
     combine their responses in one delayed pullback. D and W cutoffs are used
     as supplied and are not numerically interchangeable.
 
-    ``sequential_virtual=True`` selects a deterministic sequential W/D construction:
+    ``sequential_virtual=None`` defaults to True for D and False for explicit
+    W or V selection. Pass False to use independent D selection, or True to
+    enable sequential W. Sequential selection uses a deterministic construction:
     select the occupied matrix first, then rebuild the virtual matrix with the
     retained partner occupied projector. Full-ED MP2 energy and the occupied
     matrix remain unchanged. D projects the full-ED amplitudes on both density
@@ -332,11 +334,14 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
     normalized domain projections of the physical Boys targets. Domain space
     is the only supported definition. Zero cutoffs retain the full ED.
     Resident H_ED reuse is the default for energies and gradients; set
-    PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE=direct for regeneration.
+    PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE=direct for regeneration or
+    batched to share raw integral blocks across LIS transformations.
     """
     if matrix_kind not in ('D', 'W', 'V'):
         raise ValueError("matrix_kind must be 'D', 'W' or 'V'")
     _validate_baseline(baseline_kind, matrix_kind, baseline_controls)
+    if sequential_virtual is None:
+        sequential_virtual = matrix_kind == 'D'
     if not isinstance(sequential_virtual, bool):
         raise TypeError('sequential_virtual must be a bool')
     if sequential_virtual and matrix_kind not in ('W', 'D'):
@@ -668,7 +673,7 @@ def _solve_fragment(mf, common, static, fragment_index, matrices, group, *,
                     verbose_imp, ccsd_t, triples_controls=None, with_grad=False,
                     vvvv_direct=False, cc_solver='deterministic', stc_cc_controls=None,
                     frame=None, correlation_auxbasis=None, df_compressor=None,
-                    sampling_frame=None, prepared_lis=None):
+                    sampling_frame=None, prepared_lis=None, df_factors=None):
     """Return MP2-LIS, CCSD and triples; stochastic calls also return diagnostics."""
     representative = group.representative_index
     if frame is None:
@@ -690,6 +695,8 @@ def _solve_fragment(mf, common, static, fragment_index, matrices, group, *,
                     static.mp2_static.fragments[representative].pao_center_atoms, dtype=numpy.int32)}
     options = basis_kwargs(correlation_auxbasis)
     options['active_nocc'] = lis.active_occupied_coeff.shape[1]
+    if df_factors is not None:
+        options['df_factors'] = df_factors
     if df_compressor is not None:
         options['df_compressor'] = df_compressor
     if cc_solver == 'stc':
@@ -757,6 +764,8 @@ def _run_group(state, static, group, baseline_controls, matrix_controls, *,
         return _run_group_responses(state, static, group, baseline_controls,
                                     matrix_controls, **options)
     with _group_df_scope(state, static, group, with_grad=with_grad) as shared:
+        if shared.receipt.get('cache_mode') == 'batched':
+            options['batch_scope'] = shared
         records = _run_group_responses(state, static, group, baseline_controls,
                                        matrix_controls, **options)
         with resource_profile.section('stc.cc.shared_df_integral_pullback',
@@ -819,10 +828,22 @@ def _fragment_matrix_forward(state, static, frame, host, index, targets, matrix_
     return forward, rotation_tape
 
 
+@dataclass
+class _FragmentWork:
+    index: int
+    static: CCSDSelections
+    forward: dict
+    matrices: dict
+    prepared_lis: dict
+    rotation_tape: object
+    correction: tuple | None = None
+
+
 def _run_group_responses(state, static, group, baseline_controls, matrix_controls, *,
                         with_grad, verbose_imp, ccsd_t, triples_controls=None,
                         vvvv_direct=False,
-                        cc_solver='deterministic', stc_cc_controls=None, lis_aux_svd_tol=None):
+                        cc_solver='deterministic', stc_cc_controls=None, lis_aux_svd_tol=None,
+                        batch_scope=None):
     """Complete one owned group's preparation, baseline and physical-fragment responses.
 
     All process-local VJPs and matrix replay records are consumed here. Only
@@ -848,22 +869,42 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
     orbital_batch = _orbital_matrix_batch(static, fragments, frame, host, matrix_controls,
                                           with_grad=with_grad)
     orbital_bars = []
-    for slot, (index, targets) in enumerate(fragments):
+    domain_baseline = getattr(static, 'baseline_kind', 'domain') == 'domain'
+
+    def prepare_fragment(slot, index, targets):
         forward = orbital_batch.forwards[slot] if orbital_batch is not None else None
         forward, rotation_tape = _fragment_matrix_forward(
             state, static, frame, host, index, targets, matrix_controls,
             with_grad=with_grad, forward=forward)
-        domain_baseline = getattr(static, 'baseline_kind', 'domain') == 'domain'
-        if domain_baseline:
-            state['energy'] = state['energy'] + forward['energy']
-            state['baseline_energy'] = state.get('baseline_energy', 0.) + float(forward['energy'])
-            state['variance'] += float(forward['diagnostics']['energy_standard_error']) ** 2
         matrices = {name: np.asarray(forward[name]) for name in ('occupied', 'virtual')}
         # Call-local orbitals and tape: share selection's construction with all
         # solver replicas, without freezing the physical LIS response.
         prepared_lis = {}
         fragment_static = _select_current_fragment(state, static, index, group, frame, forward,
             prepared_lis=prepared_lis, with_grad=with_grad)
+        if batch_scope is not None and 'value' not in prepared_lis:
+            # Saved selections normally rebuild inside the solver VJP. For a
+            # batch we need the numerical orbitals before any solver starts.
+            def rebuild(mf, common, blocks, coeff):
+                current = frame._replace(occupied_coeff=coeff[0], virtual_coeff=coeff[1])
+                lis = _build_solver_lis(mf, common, fragment_static.lis_static,
+                                        index, blocks, current, group.representative_index)
+                return _SolverLIS(lis.mo_coeff, lis.fragment_iao_coeff,
+                                  lis.active_occupied_coeff, lis.active_virtual_coeff,
+                                  tuple(lis.frozen))
+            args = state['mf'], state['common'], matrices, frame_coeff
+            if with_grad:
+                prepared_lis['value'], prepared_lis['pullback'] = jax.vjp(rebuild, *args)
+            else:
+                prepared_lis['value'] = rebuild(*args)
+        return _FragmentWork(index, fragment_static, forward, matrices, prepared_lis, rotation_tape)
+
+    def solve_fragment(work, batch=None):
+        index, fragment_static = work.index, work.static
+        matrices, prepared_lis = work.matrices, work.prepared_lis
+        factors = None
+        if batch is not None and index in batch.factors:
+            factors = np.asarray(batch.factors[index])
         _clear_jax_caches('before_correction', matrices, frame_coeff, frag=index+1)
         local_triples = _fragment_triples_controls(triples_controls, index)
         sampling_frame = None
@@ -884,9 +925,11 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
                 from ._aux_compress import make_compressor
                 compressor = make_compressor(lis_aux_svd_tol)
                 solver_options['df_compressor'] = compressor
-            def correction(mf, common, blocks, coeff, lis):
+            def correction(mf, common, blocks, coeff, lis, fitted):
                 current_frame = frame._replace(occupied_coeff=coeff[0], virtual_coeff=coeff[1])
                 lis_options = {} if lis is None else {'prepared_lis': lis}
+                if fitted is not None:
+                    lis_options['df_factors'] = fitted
                 values = _solve_fragment(mf, common, fragment_static, index, blocks, group,
                                          verbose_imp=verbose_imp, ccsd_t=ccsd_t,
                                          triples_controls=local_triples, with_grad=need_grad,
@@ -911,14 +954,14 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
                             df._lno_local_df_cache = dict(cache)
                     reference = pilot_mf
                 energy, auxiliary = correction(reference, state['common'], matrices, frame_coeff,
-                                                prepared_lis.get('value'))
+                                                prepared_lis.get('value'), factors)
                 if compressor is not None:
                     auxiliary[1]['auxiliary_compression'] = dict(compressor.diagnostics)
                 return energy, auxiliary, None
             with resource_profile.section('stc.cc.correction_forward', frag=index+1):
                 energy, pullback, auxiliary = jax.vjp(
                     correction, state['mf'], state['common'], matrices, frame_coeff,
-                    prepared_lis.get('value'), has_aux=True)
+                    prepared_lis.get('value'), factors, has_aux=True)
                 jax.block_until_ready((energy, auxiliary))
             _clear_jax_caches('before_correction_pullback', energy, auxiliary, frag=index+1)
             with resource_profile.section('stc.cc.correction_pullback', frag=index+1):
@@ -933,8 +976,28 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
                 evaluate, stc_cc_controls, index, nfragments, with_grad=with_grad)
         else:
             energy, auxiliary, correction_bars = evaluate(stc_cc_controls, with_grad)
+        if factors is not None:
+            batch.consume(index, correction_bars[5] if with_grad else None)
+        work.correction = (energy, auxiliary, local_triples,
+                           correction_bars[:5] if with_grad else None)
+
+    def finish_fragment(work, local_bar=None):
+        nonlocal input_bars, frame_bars
+        index, fragment_static = work.index, work.static
+        forward, rotation_tape = work.forward, work.rotation_tape
+        prepared_lis = work.prepared_lis
+        energy, auxiliary, local_triples, correction_bars = work.correction
+        work.correction = None
+        if domain_baseline:
+            state['energy'] = state['energy'] + forward['energy']
+            state['baseline_energy'] = state.get('baseline_energy', 0.) + float(forward['energy'])
+            state['variance'] += float(forward['diagnostics']['energy_standard_error']) ** 2
         if with_grad:
             direct_bars, lis_bar = correction_bars[:4], correction_bars[4]
+            if local_bar is not None:
+                # Reverse the domain AO gather before the single LIS VJP.
+                mo_bar = lis_bar.mo_coeff.at[ao_indices].add(np.asarray(local_bar))
+                lis_bar = replace(lis_bar, mo_coeff=mo_bar)
             if lis_bar is not None:
                 # Sum replica cotangents before applying the retained LIS tape
                 # once. This includes W, overlap, targets and domain orbitals.
@@ -943,22 +1006,23 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
                     direct_bars = jax.tree.map(lambda a, b: a + b, direct_bars, lis_bars)
                     jax.block_until_ready(direct_bars)
                 del lis_bars
-            mf_bar, common_bar, matrix_bars, coeff_bars = direct_bars
-            del direct_bars, lis_bar
-            prepared_lis.clear()
-            frame_bars = tuple(left + right for left, right in zip(frame_bars, coeff_bars))
-            jax.block_until_ready((mf_bar, common_bar, matrix_bars, frame_bars))
-            # The direct host response holds the shared frame fixed; apply its
-            # accumulated frame contribution once through preparation below.
-            direct_norm = _bar_norm(mf_bar, common_bar)
-            driver._add_bars(state, mf_bar, common_bar)
-            # These bars have been accumulated into state/frame_bars. Release
-            # their separate trees and completed CC response executables before
-            # the native W reverse allocates domain-sized factor buffers.
-            del correction_bars, mf_bar, common_bar, coeff_bars
-            _clear_jax_caches('before_matrix_pullback', state['mf_bar'],
-                              state['common_bar'], frame_bars, matrix_bars,
-                              frag=index+1)
+            with resource_profile.section('stc.cc.lis_bar_bookkeeping', frag=index+1):
+                mf_bar, common_bar, matrix_bars, coeff_bars = direct_bars
+                del direct_bars, lis_bar
+                prepared_lis.clear()
+                frame_bars = tuple(left + right for left, right in zip(frame_bars, coeff_bars))
+                jax.block_until_ready((mf_bar, common_bar, matrix_bars, frame_bars))
+                # The direct host response holds the shared frame fixed; apply its
+                # accumulated frame contribution once through preparation below.
+                direct_norm = _bar_norm(mf_bar, common_bar)
+                driver._add_bars(state, mf_bar, common_bar)
+                # These bars have been accumulated into state/frame_bars. Release
+                # their separate trees and completed CC response executables before
+                # the native W reverse allocates domain-sized factor buffers.
+                del correction_bars, mf_bar, common_bar, coeff_bars
+                _clear_jax_caches('before_matrix_pullback', state['mf_bar'],
+                                  state['common_bar'], frame_bars, matrix_bars,
+                                  frag=index+1)
             if orbital_batch is not None:
                 # Only W seeds survive this solver; CC/LIS tapes and direct RI
                 # coefficient responses have already been consumed above.
@@ -986,55 +1050,90 @@ def _run_group_responses(state, static, group, baseline_controls, matrix_control
                         bars = backend.pullback_matrices(
                             host, forward, energy_bar=float(domain_baseline), occupied_bar=matrix_bars['occupied'],
                             virtual_bar=matrix_bars['virtual'])
-                validate_input_cotangents(bars, inputs)
-                if input_bars is None:
-                    # Native outputs are owned and writable, including the empty
-                    # fast path. Adopt them without duplicating the domain-sized
-                    # B bar; diagnostic wrappers may return read-only snapshots.
-                    input_bars = {name: value if value.flags.writeable else value.copy()
-                                  for name, value in bars.items()}
-                else:
-                    for name in inputs:
-                        input_bars[name] += bars[name]
-                del matrix_bars, bars
+                with resource_profile.section('stc.cc.matrix_bar_bookkeeping', frag=index+1):
+                    validate_input_cotangents(bars, inputs)
+                    if input_bars is None:
+                        # Native outputs are owned and writable, including the empty
+                        # fast path. Adopt them without duplicating the domain-sized
+                        # B bar; diagnostic wrappers may return read-only snapshots.
+                        input_bars = {name: value if value.flags.writeable else value.copy()
+                                      for name, value in bars.items()}
+                    else:
+                        for name in inputs:
+                            input_bars[name] += bars[name]
+                    del matrix_bars, bars
         else:
             direct_norm = None
-        values, diagnostics = auxiliary
-        def diagnostic_value(value):
-            value = numpy.asarray(value)
-            return value.item() if value.ndim == 0 else value.tolist()
-        diagnostics = jax.tree_util.tree_map(diagnostic_value, diagnostics)
-        cc_diagnostics = diagnostics.pop('ccsd', None)
-        compression_diagnostics = diagnostics.pop('auxiliary_compression', None)
-        if local_triples is not None:
-            diagnostics.update({key: local_triples[key] for key in (
-                'target_standard_error', 'fragment_variance_fraction',
-                'fragment_reference_energy', 'fragment_occupied_count',
-                'total_active_occupied', 'variance_allocation') if key in local_triples})
-        state['energy'] = state['energy'] + energy
-        jax.block_until_ready((state['energy'], state['mf_bar'], state['common_bar']))
-        records.append(FragmentComponents(index, *(float(value) for value in values),
-                                           (float(forward['energy']) if 'energy' in forward else None),
-                                           *_fragment_dimensions(fragment_static, index),
-                                           direct_norm, None,
-                                           {key: value for key, value in forward['diagnostics'].items()
-                                            if key not in ('occupied_standard_error',
-                                                           'virtual_standard_error')},
-                                           triples_method=(triples_controls['mode']
-                                               if ccsd_t and triples_controls is not None else
-                                               'deterministic' if ccsd_t else 'none'),
-                                           triples_standard_error=float(diagnostics.get('standard_error', 0.)),
-                                           triples_samples=int(diagnostics.get('samples', 0)),
-                                           triples_timings={key: value for key, value in diagnostics.items()
-                                                            if key.endswith('_seconds')} or None,
-                                           triples_diagnostics=diagnostics or None,
-                                           ccsd_method=cc_solver,
-                                           ccsd_diagnostics=cc_diagnostics,
-                                           auxiliary_compression=compression_diagnostics))
-        del forward, matrices, evaluate, pilot_mf, energy, values, auxiliary, diagnostics, fragment_static
-        del prepared_lis
-        release_consumed_inputs(forward_only=not with_grad)
-        gc.collect()
+        with resource_profile.section('stc.cc.fragment_bookkeeping', frag=index+1):
+            values, diagnostics = auxiliary
+            def diagnostic_value(value):
+                value = numpy.asarray(value)
+                return value.item() if value.ndim == 0 else value.tolist()
+            diagnostics = jax.tree_util.tree_map(diagnostic_value, diagnostics)
+            cc_diagnostics = diagnostics.pop('ccsd', None)
+            compression_diagnostics = diagnostics.pop('auxiliary_compression', None)
+            if local_triples is not None:
+                diagnostics.update({key: local_triples[key] for key in (
+                    'target_standard_error', 'fragment_variance_fraction',
+                    'fragment_reference_energy', 'fragment_occupied_count',
+                    'total_active_occupied', 'variance_allocation') if key in local_triples})
+            state['energy'] = state['energy'] + energy
+            jax.block_until_ready((state['energy'], state['mf_bar'], state['common_bar']))
+            records.append(FragmentComponents(index, *(float(value) for value in values),
+                                               (float(forward['energy']) if 'energy' in forward else None),
+                                               *_fragment_dimensions(fragment_static, index),
+                                               direct_norm, None,
+                                               {key: value for key, value in forward['diagnostics'].items()
+                                                if key not in ('occupied_standard_error',
+                                                               'virtual_standard_error')},
+                                               triples_method=(triples_controls['mode']
+                                                   if ccsd_t and triples_controls is not None else
+                                                   'deterministic' if ccsd_t else 'none'),
+                                               triples_standard_error=float(diagnostics.get('standard_error', 0.)),
+                                               triples_samples=int(diagnostics.get('samples', 0)),
+                                               triples_timings={key: value for key, value in diagnostics.items()
+                                                                if key.endswith('_seconds')} or None,
+                                               triples_diagnostics=diagnostics or None,
+                                               ccsd_method=cc_solver,
+                                               ccsd_diagnostics=cc_diagnostics,
+                                               auxiliary_compression=compression_diagnostics))
+            release_consumed_inputs(forward_only=not with_grad)
+
+    if batch_scope is None:
+        for slot, (index, targets) in enumerate(fragments):
+            work = prepare_fragment(slot, index, targets)
+            solve_fragment(work)
+            finish_fragment(work)
+            del work
+            with resource_profile.section('stc.cc.fragment_gc', frag=index+1):
+                gc.collect()
+    else:
+        from pyscfad.lno._df_batch import BatchedLIS
+        from pyscfad.lno.tools import ao_index_by_atom
+        ao_indices = ao_index_by_atom(state['mf'].mol, batch_scope.atoms)
+        pending = {i: prepare_fragment(slot, i, targets)
+                   for slot, (i, targets) in enumerate(fragments)}
+        with resource_profile.section('stc.cc.lis_df_forward'):
+            coefficients = {}
+            for i, item in pending.items():
+                lis = item.prepared_lis['value']
+                if lis.active_occupied_coeff.shape[1] and lis.active_virtual_coeff.shape[1]:
+                    coefficients[i] = numpy.asarray(lis.mo_coeff)[ao_indices]
+            batch = BatchedLIS(batch_scope, coefficients)
+            del coefficients
+        # Consume the expensive solver tapes immediately. Only the fragment
+        # responses and LIS/matrix tapes wait for the shared coefficient pass.
+        for index, _ in fragments:
+            solve_fragment(pending[index], batch)
+            with resource_profile.section('stc.cc.fragment_gc', frag=index+1):
+                gc.collect()
+        local_bars = {}
+        if with_grad:
+            with resource_profile.section('stc.cc.lis_df_pullback'):
+                local_bars = batch.coefficient_pullback()
+        del batch
+        for index, _ in fragments:
+            finish_fragment(pending.pop(index), local_bars.pop(index, None))
     if orbital_batch is not None and with_grad:
         with resource_profile.section('stc.cc.orbital_matrix_pullback'):
             input_bars = backend.pullback_orbital_matrices(
@@ -1123,7 +1222,8 @@ def _run_serial(state, static, baseline, matrix, *, with_grad, include_hf,
             _clear_jax_caches('after_group', state['energy'], state['mf_bar'],
                               state['common_bar'], frag=group.representative_index+1)
             save_progress(checkpoint, state, records, position + 1, True, with_grad=with_grad)
-            gc.collect()
+            with resource_profile.section('stc.cc.domain_gc', group=position):
+                gc.collect()
         from pyscfad.tools._response_checkpoint import scope
         with scope(checkpoint):
             return _finish(state, static, records, with_grad=with_grad, include_hf=include_hf,

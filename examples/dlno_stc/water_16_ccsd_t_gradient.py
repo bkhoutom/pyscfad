@@ -250,7 +250,7 @@ def calculate(args):
         (output / 'domain_sizes.json').write_text(json.dumps(domain_sizes, indent=2) + '\n')
         print('MP2 domain sizes: ' + json.dumps(domain_sizes), flush=True)
         return ccsd.build_static_selections(
-            mf, domains, thresh_occ=args.lno_occ, thresh_vir=args.lno_vir,
+            mf, domains, matrix_kind='W', thresh_occ=args.lno_occ, thresh_vir=args.lno_vir,
             baseline_controls=baseline, matrix_controls=matrix, merge_identical=True)
 
     energy, mol_bar, components = ccsd.value_and_grad(

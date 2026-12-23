@@ -1,4 +1,4 @@
-"""Factorized direct V against explicit four-index Coulomb oracles."""
+"""Streamed V against explicit four-index Coulomb/exchange oracles."""
 from dataclasses import replace
 
 import jax
@@ -7,21 +7,22 @@ import numpy as np
 import pytest
 
 from pyscfad.dlno_stc import backend, ccsd, _restart
-from pyscfad.dlno_stc.controls import normalize_matrix_controls
+from pyscfad.dlno_stc.controls import normalize_matrix_controls, estimate_matrix_memory
 from pyscfad.dlno_stc.lis import LISSelections
 from pyscfad.dlno_stc.test.test_shared_ccsd_pullback import group_case
 
 
 def explicit(b, targets, xp=np):
     g = xp.einsum('Pia,Pjb->ijab', b[:, targets, :], b)
-    return (xp.einsum('ijab,ikab->jk', g, g),
-            .5 * (xp.einsum('ijab,ijcb->ac', g, g)
-                  + xp.einsum('ijba,ijbc->ac', g, g)))
+    u = 2 * g - g.swapaxes(2, 3)
+    return (xp.einsum('ijab,ikab->jk', g, u),
+            .5 * (xp.einsum('ijab,ijcb->ac', g, u)
+                  + xp.einsum('ijba,ijbc->ac', g, u)))
 
 
 @pytest.mark.parametrize('batch', [None, 1, 2])
 @pytest.mark.parametrize('targets', [(1,), (2, 0), (0, 1, 2)])
-def test_factorized_v_and_response_match_explicit_coulomb(targets, batch):
+def test_streamed_v_and_response_match_explicit_coulomb_exchange(targets, batch):
     rng = np.random.default_rng(63)
     b = rng.normal(size=(7, 3, 4)) * .2
     inputs = dict(B=b, foo=-np.eye(3), fvv=np.eye(4))
@@ -48,6 +49,46 @@ def test_factorized_v_and_response_match_explicit_coulomb(targets, batch):
     h = 1e-5
     fd = (loss(b + h * direction) - loss(b - h * direction)) / (2 * h)
     np.testing.assert_allclose(np.sum(bars['B'] * direction), fd, atol=2e-8)
+
+
+def test_exchange_changes_selection_spectrum_and_preserves_self_pair():
+    # Orthogonal target/partner virtual vectors give a pure off-diagonal J
+    # block. Exchange changes the relative channel weights, not just the scale.
+    b = np.array([[[1., 0.], [0., 1.]]])
+    inputs = dict(B=b, foo=-np.eye(2), fvv=np.eye(2))
+    result = backend.solve_matrices(inputs, dict(target_indices=(0,)), {}, matrix_kind='V')
+    np.testing.assert_allclose(result['occupied'], np.diag([1., 2.]))
+    np.testing.assert_allclose(result['virtual'], np.diag([2., 1.]))
+    # The old Coulomb-only result was diag(1,1) / diag(1.5,.5).
+
+
+@pytest.mark.parametrize('shape', [(0, 2, 3), (3, 1, 2), (2, 3, 1)])
+def test_exchange_degenerate_spaces_and_single_target_response(shape):
+    rng = np.random.default_rng(15)
+    b = rng.normal(size=shape)
+    inputs = dict(B=b, foo=-np.eye(shape[1]), fvv=np.eye(shape[2]))
+    result = backend.solve_matrices(inputs, dict(target_indices=(0,)), {}, matrix_kind='V')
+    for name, expected in zip(('occupied', 'virtual'), explicit(b, [0])):
+        np.testing.assert_allclose(result[name], expected, atol=1e-13)
+    bars = backend.pullback_matrices(inputs, result, energy_bar=0.,
+        occupied_bar=np.eye(shape[1]), virtual_bar=np.eye(shape[2]))
+    expected = jax.grad(lambda x: sum(jnp.trace(v) for v in explicit(x, jnp.array([0]), jnp)))(b)
+    np.testing.assert_allclose(bars['B'], expected, atol=1e-12)
+
+
+def test_exchange_workspace_streams_targets_and_replay_rejects_old_kernel(monkeypatch):
+    from pyscfad.dlno_stc import _v_matrices
+    for reverse in (False, True):
+        single = estimate_matrix_memory(7, 3, 4, 1, {}, matrix_kind='V', with_grad=reverse)
+        multiple = estimate_matrix_memory(7, 3, 4, 3, {}, matrix_kind='V', with_grad=reverse)
+        assert single == multiple
+        assert single['integral_channels'] >= 8 * 3 * 4**2
+    inputs = dict(B=np.ones((2, 2, 1)), foo=-np.eye(2), fvv=np.eye(1))
+    forward = backend.solve_matrices(inputs, dict(target_indices=(0,)), {}, matrix_kind='V')
+    monkeypatch.setattr(_v_matrices, 'matrix_kernel_version', 'different_exchange_definition')
+    with pytest.raises(ValueError, match='fingerprint'):
+        backend.pullback_matrices(inputs, forward, energy_bar=0.,
+            occupied_bar=np.eye(2), virtual_bar=np.eye(1))
 
 
 def test_v_controls_replay_and_empty_virtual_space():

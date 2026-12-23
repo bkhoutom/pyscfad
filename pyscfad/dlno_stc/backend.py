@@ -194,7 +194,7 @@ def solve_matrices(inputs, metadata, controls, *, matrix_kind="W", aux_offsets=N
     selected MP2 energy separately.
     CCSD/(T) consumes this forward result for its MP2 baseline and LIS response.
     Standalone MP2 uses the scalar solve interface instead.
-    V returns direct Coulomb matrices only, without a scalar energy.
+    V returns spin-summed Coulomb/exchange matrices, without a scalar energy.
     """
     from .controls import normalize_matrix_controls
 

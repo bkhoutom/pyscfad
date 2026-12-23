@@ -9,16 +9,20 @@ from pyscfad.dlno_stc.test.test_triples_stable import fixture
 def test_batched_mrcc_matches_full_small_batch(monkeypatch):
     x = fixture(selected=2)
     answers = []
-    for cap in ('0', '16'):
-        monkeypatch.setenv('PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB', cap)
+    for cap in (None, '0', '16'):
+        if cap is None:
+            monkeypatch.delenv('PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB', raising=False)
+        else:
+            monkeypatch.setenv('PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB', cap)
         result, bars = run_mrcc(x, [.1, .4, .7], [.8, -.2, .3],
             with_grad=True, max_memory=2000.)
         answers.append((result[0], bars))
         assert result[1]['occupied_block_batch_size'] <= 128
         if cap == '0':
             assert result[1]['occupied_block_batch_size'] == 1
-    for a, b in zip([answers[0][0], *answers[0][1]], [answers[1][0], *answers[1][1]]):
-        np.testing.assert_allclose(a, b, rtol=3e-10, atol=3e-12)
+    for energy, bars in answers[1:]:
+        for a, b in zip([answers[0][0], *answers[0][1]], [energy, *bars]):
+            np.testing.assert_allclose(a, b, rtol=3e-10, atol=3e-12)
 
 
 @pytest.mark.parametrize('batch', [0, 129])

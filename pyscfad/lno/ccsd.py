@@ -319,25 +319,31 @@ class _ChemistsERIs(dfccsd._ChemistsERIs):
         self.mo_energy = np.diagonal(self.fock).real
         return self
 
-def _make_df_eris_incore(cc, mo_coeff=None, fockao=None, s1e=None):
+def _make_df_eris_incore(cc, mo_coeff=None, fockao=None, s1e=None, *, df_factors=None):
     eris = _ChemistsERIs()
     eris._common_init_(cc, mo_coeff, fockao)
     nocc = eris.nocc
     nmo = eris.fock.shape[0]
     nvir = nmo - nocc
 
-    mo = np.asarray(eris.mo_coeff)
-    ijslice = (0, nmo, 0, nmo)
-    atmlst = getattr(cc, '_domain_atmlst', None)
-    local = getattr(cc, '_domain_orbitals', False)
-    if local:
-        from .tools import ao_index_by_atom
-        mo = mo[ao_index_by_atom(cc.mol, atmlst)]
-    Lpq = lno_df.transform_df_to_mo(
-        cc._scf, mo, ijslice, aosym='s2', mosym='s1', atmlst=atmlst, s1e=s1e,
-        coeff_is_local=local, aux_atmlst=getattr(cc, "_aux_atmlst", None),
-        correlation_auxbasis=getattr(cc, 'correlation_auxbasis', None),
-    ).reshape(-1, nmo, nmo)
+    if df_factors is None:
+        mo = np.asarray(eris.mo_coeff)
+        ijslice = (0, nmo, 0, nmo)
+        atmlst = getattr(cc, '_domain_atmlst', None)
+        local = getattr(cc, '_domain_orbitals', False)
+        if local:
+            from .tools import ao_index_by_atom
+            mo = mo[ao_index_by_atom(cc.mol, atmlst)]
+        Lpq = lno_df.transform_df_to_mo(
+            cc._scf, mo, ijslice, aosym='s2', mosym='s1', atmlst=atmlst, s1e=s1e,
+            coeff_is_local=local, aux_atmlst=getattr(cc, "_aux_atmlst", None),
+            correlation_auxbasis=getattr(cc, 'correlation_auxbasis', None),
+        ).reshape(-1, nmo, nmo)
+
+    else:
+        if df_factors.ndim != 2 or df_factors.shape[1] != nmo*nmo:
+            raise ValueError('Invalid precomputed LIS DF factors')
+        Lpq = df_factors.reshape(-1, nmo, nmo)
 
     compressor = getattr(cc, 'df_compressor', None)
     if compressor is not None:
@@ -494,7 +500,7 @@ def _impurity_solve_core(mf, mo_coeff, lo_coeff, fock, s1e, frozen=None,
                          profile_info=None, profile_pass=None,
                          triples_solver=None, mp2_solver=None, vvvv_direct=False,
                          amplitude_solver=None, active_nocc=None, correlation_auxbasis=None,
-                         df_compressor=None):
+                         df_compressor=None, df_factors=None):
     '''Numerical core of :func:`impurity_solve`; see that function for docs.
 
     Takes ``fock`` and ``s1e`` directly (rather than the parent ``eris``
@@ -603,7 +609,10 @@ def _impurity_solve_core(mf, mo_coeff, lo_coeff, fock, s1e, frozen=None,
     total_start = time.perf_counter()
     phase_start = time.perf_counter()
     profile_phase = resource_profile.start()
-    imp_eris = mcc.ao2mo(fockao=fock, s1e=s1e)
+    if df_factors is None:
+        imp_eris = mcc.ao2mo(fockao=fock, s1e=s1e)
+    else:
+        imp_eris = _make_df_eris_incore(mcc, fockao=fock, s1e=s1e, df_factors=df_factors)
     phase_times = {'ao2mo_s': time.perf_counter() - phase_start}
     resource_profile.finish(
         'solver.df_ao2mo_and_eris',

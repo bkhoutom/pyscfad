@@ -16,7 +16,7 @@ def selected(molecule):
     domains = dlno_stc.build_domain_selections(
         mf, frozen=1, full_domain=True, mp2_laplace_points=5)
     coupled = ccsd.build_static_selections(
-        mf, domains, thresh_occ=0., thresh_vir=0., triples_laplace_points=3)
+        mf, domains, thresh_occ=0., thresh_vir=0., matrix_kind='W', triples_laplace_points=3)
     from pyscfad.dlno_stc.test._saved_selection import save_from_run
     coupled = save_from_run(mf, coupled)
     return mf, domains, coupled

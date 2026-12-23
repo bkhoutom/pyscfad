@@ -1,11 +1,11 @@
-"""Select direct fragment integrals or resident H reuse."""
+"""Select direct, batched LIS, or resident half-transformed integrals."""
 import os
 
 
 def cache_mode(*, default='half'):
     mode = os.environ.get('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', default).lower()
-    if mode not in ('direct', 'half'):
-        raise ValueError('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE must be direct or half')
+    if mode not in ('direct', 'batched', 'half'):
+        raise ValueError('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE must be direct, batched or half')
     return mode
 
 

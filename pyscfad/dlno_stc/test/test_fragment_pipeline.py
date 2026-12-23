@@ -141,7 +141,7 @@ def test_pipeline_matches_saved_labels_with_one_w_and_full_gradient(molecular_gr
     monkeypatch.setattr(ccsd.backend, 'solve_matrices', counted_forward)
     monkeypatch.setattr(ccsd.backend, 'pullback_matrices', counted_reverse)
     plan = ccsd.build_static_selections(
-        case.mf, case.static.mp2_static, thresh_occ=1e-4, thresh_vir=3e-5,
+        case.mf, case.static.mp2_static, thresh_occ=1e-4, thresh_vir=3e-5, matrix_kind='W',
         **cc_options(case.controls, case.controls))
     assert counts == dict(forward=0, reverse=0)
     assert forwards == reverses == []
@@ -188,7 +188,7 @@ def test_public_gradient_factory_with_occupied_count_budget(
 
     def build_static(mf):
         plan = ccsd.build_static_selections(mf, case.static.mp2_static,
-             thresh_occ=1e-4, thresh_vir=3e-5,
+             thresh_occ=1e-4, thresh_vir=3e-5, matrix_kind='W',
             **cc_options(case.controls, case.controls))
         plans.append(plan)
         return plan

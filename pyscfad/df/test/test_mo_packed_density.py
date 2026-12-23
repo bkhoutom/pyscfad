@@ -147,6 +147,28 @@ def test_symmetric_seed_fallback_for_old_native_library(monkeypatch, generic_ava
         v._int3c_mo_packed_density(c, -c, z, symmetric=True)
 
 
+@pytest.mark.parametrize('symmetric,nao,use_tiles', [
+    (True, 383, False), (True, 384, True),
+    (False, 511, False), (False, 512, True),
+])
+def test_auto_tiles_high_ranks_at_ao_threshold(monkeypatch, symmetric, nao, use_tiles):
+    kernel = v._half_to_packed_symmetric_tiles if symmetric else v._half_to_packed_tiles
+    if kernel is None:
+        pytest.skip('Updated AO2MO native library is unavailable')
+    monkeypatch.setenv('PYSCFAD_DF_MO_DENSITY_BACKEND', 'auto')
+    rng = np.random.default_rng(95)
+    ck = rng.normal(size=(nao, 180))
+    cl = ck if symmetric else rng.normal(size=(nao, 213))
+    z = rng.normal(size=(1, ck.shape[1], cl.shape[1]))
+    if symmetric:
+        z = .5 * (z + z.swapaxes(1, 2))
+    workspace = {}
+    actual = v._int3c_mo_packed_density(ck, cl, z, symmetric=symmetric, workspace=workspace)
+    assert ('tiles' in workspace) == use_tiles
+    expected = v._pack_tril_symmetric_sum(ck @ z @ cl.T)
+    np.testing.assert_allclose(actual, expected, atol=2e-10, rtol=2e-11)
+
+
 @pytest.mark.parametrize('nao,rank', [(508, 93), (624, 145), (872, 120)])
 def test_auto_selects_symmetric_kernel_for_c20_lis_shapes(monkeypatch, nao, rank):
     native = v._half_to_packed_symmetric_tiles

@@ -27,7 +27,7 @@ def molecular_group():
     domains = accept.selection(mf)
     controls = dict(accept.controls(), threads=1)
     static = ccsd.build_static_selections(
-        mf, domains, thresh_occ=1e-4, thresh_vir=3e-5,
+        mf, domains, thresh_occ=1e-4, thresh_vir=3e-5, matrix_kind='W',
         **cc_options(controls, controls))
     from pyscfad.dlno_stc.test._saved_selection import save_from_run
     static = save_from_run(mf, static)
@@ -142,7 +142,7 @@ def test_selection_reuses_prepared_frame(molecular_group, monkeypatch):
     counts = counted_frames(monkeypatch)
     # Every preparation group builds one shared frame for all its fragments.
     selected = ccsd.build_static_selections(
-        case.mf, case.static.mp2_static, thresh_occ=1e-4, thresh_vir=3e-5,
+        case.mf, case.static.mp2_static, thresh_occ=1e-4, thresh_vir=3e-5, matrix_kind='W',
         **cc_options(case.controls, case.controls),)
     assert counts == dict(forward=0, reverse=0)
     from pyscfad.dlno_stc.test._saved_selection import save_from_run

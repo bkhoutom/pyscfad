@@ -8,7 +8,7 @@ from .protocol import validate_matrix_kind
 
 DEFAULT_ENERGY_TOLERANCE = 3e-4  # Hartree (0.3 mHa)
 DEFAULT_TRIPLES_TRACE_EXPONENT = 5.0
-DEFAULT_TRIPLES_WORKSPACE_GIB = 16.0
+DEFAULT_TRIPLES_WORKSPACE_GIB = 64.0
 
 
 def default_laplace_grid():
@@ -264,11 +264,12 @@ def estimate_matrix_memory(naux, nocc, nvir, ntarget, controls, *, matrix_kind='
     threads = settings['threads']
     batch = ntarget if settings['target_batch_size'] is None else min(ntarget, settings['target_batch_size'])
     if matrix_kind == 'V':
-        # No four-index amplitudes. Bound layout copies, target panels,
-        # Gram matrices and the explicit polynomial reverse.
-        breakdown = dict(factor_buffers=(8 if with_grad else 3) * factor,
-                         target_buffers=8 * (5 if with_grad else 3) * naux * batch * nvir,
-                         auxiliary_grams=8 * (6 if with_grad else 3) * naux**2,
+        # Exchange needs one target's (j,a,b) integrals and spin channels.
+        # All targets are streamed, even when target_batch_size is omitted.
+        # Include packed panels and reverse temporaries, not a full (i,j,a,b).
+        breakdown = dict(factor_buffers=(4 if with_grad else 2) * factor,
+                         target_buffers=8 * naux * nvir,
+                         integral_channels=8 * (12 if with_grad else 7) * nocc * nvir**2,
                          output_buffers=8 * matrices)
         breakdown['total_bytes'] = sum(breakdown.values())
         return breakdown

@@ -1,13 +1,17 @@
-"""Direct Coulomb Gram matrices for LIS selection, without MP2 amplitudes.
+"""Spin-summed Coulomb/exchange matrices without MP2 amplitudes.
 
-For real g[i,j,a,b] = (ia|jb), summed over selected targets i:
-    Vo[j,k] = sum(i,a,b) g[i,j,a,b] g[i,k,a,b]
-    Vv[a,c] = .5 sum(i,j,b) (g[i,j,a,b] g[i,j,c,b]
-                             + g[i,j,b,a] g[i,j,b,c]).
-No spin factor or exchange term is included. Eigenvalues have units Eh**2.
-Auxiliary Gram contractions give quartic dense cost and cubic storage.
+For real g[i,j,a,b] = (ia|jb), let u = 2*g - g.swapaxes(2, 3).
+Summing over selected targets i gives the closed-shell numerator density:
+    Vo[j,k] = sum(i,a,b) g[i,j,a,b] u[i,k,a,b]
+    Vv[a,c] = .5 sum(i,j,b) (g[i,j,a,b] u[i,j,c,b]
+                             + g[i,j,b,a] u[i,j,b,c]).
+Equivalently, the symmetric and antisymmetric virtual-pair channels have
+positive Gram weights 1 and 3. Both matrices are positive semidefinite with
+equal traces. Eigenvalues have units Eh**2; there are no energy denominators.
+Stream one target's g[j,a,b] at a time: cubic storage, quintic dense cost
+when the target, occupied, virtual and auxiliary dimensions grow together.
 Only a fingerprint and small metadata survive forward; reverse rebuilds the
-Gram matrices and returns the exact arbitrary-seed DF-factor derivative.
+channels and returns the exact arbitrary-seed DF-factor derivative.
 """
 from dataclasses import dataclass
 from time import perf_counter
@@ -18,7 +22,7 @@ from threadpoolctl import threadpool_limits
 from .controls import normalize_matrix_controls, estimate_matrix_memory, check_solver_memory
 from .protocol import matrix_request_fingerprint, validate_full_inputs, validate_matrix_result
 
-matrix_kernel_version = 'direct_coulomb_v_v1'
+matrix_kernel_version = 'spin_summed_coulomb_exchange_v_v2'
 
 
 @dataclass(frozen=True)
@@ -36,18 +40,22 @@ def _target_batches(targets, settings):
         yield list(targets[first:first + size])
 
 
-def _grams(b, targets, settings):
+def _target_integrals(b, targets, settings):
+    """Yield (ia|jb) for one i, never the full target/partner tensor."""
     p, no, nv = b.shape
     x = b.reshape(p, no * nv)
-    h = x @ x.T
-    k = np.zeros_like(h)
-    vv = np.zeros((nv, nv))
     for indices in _target_batches(targets, settings):
-        y = b[:, indices, :].reshape(p, len(indices) * nv)
-        k += y @ y.T
-        hy = (h @ y).reshape(p, len(indices), nv)
-        vv += .5 * np.einsum('Pia,Pic->ac', y.reshape(hy.shape), hy)
-    return x, h, k, vv
+        for i in indices:
+            yield i, (b[:, i, :].T @ x).reshape(nv, no, nv).transpose(1, 0, 2)
+
+
+def _channel(g, sign):
+    return .5 * (g + sign * g.swapaxes(1, 2))
+
+
+def _panels(q):
+    no, nv, _ = q.shape
+    return q.reshape(no, nv * nv), q.transpose(1, 0, 2).reshape(nv, no * nv)
 
 
 def _memory(inputs, targets, settings, with_grad):
@@ -69,10 +77,14 @@ def solve(inputs, metadata, controls):
     started = perf_counter()
     with threadpool_limits(settings['threads'], user_api='blas'):
         b = np.asarray(inputs['B'])
-        x, _, k, vv = _grams(b, targets, settings)
-        kb = (k @ x).reshape(b.shape)
-        vo = _sym(np.einsum('Pja,Pka->jk', b, kb))
-        vv = _sym(vv + .5 * np.einsum('Pja,Pjc->ac', b, kb))
+        _, no, nv = b.shape
+        vo, vv = np.zeros((no, no)), np.zeros((nv, nv))
+        for _, g in _target_integrals(b, targets, settings):
+            for sign, weight in ((1, 1.), (-1, 3.)):
+                qo, qv = _panels(_channel(g, sign))
+                vo += weight * (qo @ qo.T)
+                vv += weight * (qv @ qv.T)
+        vo, vv = _sym(vo), _sym(vv)
     diagnostics = dict(mode='deterministic', matrix_kind='V',
         native_version=matrix_kernel_version, threads=settings['threads'],
         occupied_frobenius_se=0., virtual_frobenius_se=0.,
@@ -95,7 +107,8 @@ def pullback(inputs, forward, *, energy_bar, occupied_bar, virtual_bar):
     settings = normalize_matrix_controls(forward['controls'], 'V')
     fingerprint = matrix_request_fingerprint(
         inputs, forward['metadata'], settings, None, matrix_kind='V')
-    if not isinstance(replay, _Replay) or replay.fingerprint != fingerprint:
+    if (not isinstance(replay, _Replay) or replay.fingerprint != fingerprint
+            or forward['metadata'].get('native_version') != matrix_kernel_version):
         raise ValueError('V matrix replay fingerprint changed')
     seeds = []
     for name, value in (('occupied', occupied_bar), ('virtual', virtual_bar)):
@@ -109,17 +122,17 @@ def pullback(inputs, forward, *, energy_bar, occupied_bar, virtual_bar):
     with threadpool_limits(settings['threads'], user_api='blas'):
         b = np.asarray(inputs['B'])
         p, no, nv = b.shape
-        x, h, k, _ = _grams(b, targets, settings)
-        ox = np.einsum('jk,Pka->Pja', so, b).reshape(x.shape)
-        vx = (b @ sv).reshape(x.shape)
-        kbar = _sym(ox @ x.T + .5 * (vx @ x.T))
-        bbar = (k @ (2 * ox + vx)).reshape(b.shape)
-        hbar = np.zeros_like(h)
-        for indices in _target_batches(targets, settings):
-            y = b[:, indices, :]
-            vy = (y @ sv).reshape(p, len(indices) * nv)
-            y = y.reshape(vy.shape)
-            hbar += .5 * (vy @ y.T)
-            bbar[:, indices, :] += (h @ vy + 2 * kbar @ y).reshape(p, len(indices), nv)
-        bbar += ((hbar + hbar.T) @ x).reshape(b.shape)
+        x = b.reshape(p, no * nv)
+        bbar = np.zeros_like(b)
+        for i, g in _target_integrals(b, targets, settings):
+            gbar = np.zeros_like(g)
+            for sign, weight in ((1, 1.), (-1, 3.)):
+                qo, qv = _panels(_channel(g, sign))
+                qbar = 2 * weight * ((so @ qo).reshape(no, nv, nv)
+                    + (sv @ qv).reshape(nv, no, nv).transpose(1, 0, 2))
+                gbar += .5 * (qbar + sign * qbar.swapaxes(1, 2))
+            # Each DF factor participates as both target and partner, including
+            # i == j. Accumulate both paths before proceeding to the next i.
+            bbar[:, i, :] += x @ gbar.transpose(0, 2, 1).reshape(no * nv, nv)
+            bbar += (b[:, i, :] @ gbar.transpose(1, 0, 2).reshape(nv, no * nv)).reshape(b.shape)
     return dict(foo=np.zeros_like(inputs['foo']), fvv=np.zeros_like(inputs['fvv']), B=bbar)

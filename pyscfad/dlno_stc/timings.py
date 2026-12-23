@@ -22,6 +22,8 @@ PHASES = {
     'stc.domain.scf_data_prepare': ('Forward', 'Domain'),
     'stc.domain.selection': ('Forward', 'Domain'),
     'stc.domain.common_prepare': ('Forward', 'Domain'),
+    'stc.cc.lis_df_forward': ('Forward', 'Domain'),
+    'stc.cc.lis_df_pullback': ('Reverse', 'Domain'),
     'stc.cc.prepare': ('Forward', 'Domain'),
     'stc.cc.baseline': ('Forward', 'MP2'),
     'stc.cc.matrix_forward': ('Forward', 'Density matrix (W)'),

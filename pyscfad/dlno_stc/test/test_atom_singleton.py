@@ -143,7 +143,8 @@ def test_molecular_ccsdt_gradient_and_restart(tmp_path, monkeypatch):
     mf = build_mf(mol)
     domains = dlno_stc.build_domain_selections(mf, frozen=1, full_domain=True,
         boys_grouping='atom_singleton', lo_kwargs=dict(conv_tol=1e-12, conv_tol_grad=1e-9))
-    plan = ccsd.build_static_selections(mf, domains, thresh_occ=1e-3, thresh_vir=1e-4)
+    plan = ccsd.build_static_selections(mf, domains, thresh_occ=1e-3, thresh_vir=1e-4,
+                                        matrix_kind='W')
     selected = save_from_run(mf, plan, ccsd_t=True, lis_aux_svd_tol=None)
     assert len(selected.fragments) == 4
     # Change only execution ownership: keep the exact atom domains and all

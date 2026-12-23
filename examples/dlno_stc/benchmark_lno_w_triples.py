@@ -91,13 +91,15 @@ def main():
                         help="outcore builder: standard repacks a scratch tensor; direct writes final-layout panels")
     parser.add_argument("--df-memory-mb", type=float, default=4000,
                         help="shared working-memory budget for SCF J/K and correlation DF")
-    parser.add_argument("--fragment-df-mode", choices=("direct", "half"),
+    parser.add_argument("--fragment-df-mode", choices=("direct", "batched", "half"),
                         default=os.environ.get('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', 'half'),
-                        help="regenerate local integrals or retain H_ED for one-pass reuse (default)")
+                        help="regenerate local integrals, batch LIS factors, or retain H_ED for one-pass reuse (default)")
     parser.add_argument("--cc-conv-tol", type=float, default=1e-7)
     parser.add_argument("--cc-conv-tol-normt", type=float, default=1e-5)
-    parser.add_argument("--matrix-kind", choices=("W", "D"), default="W",
+    parser.add_argument("--matrix-kind", choices=("W", "D"), default="D",
                         help="LIS selection matrix; D evaluates MP2 energy explicitly")
+    parser.add_argument("--sequential-virtual", action=argparse.BooleanOptionalAction,
+                        default=None, help="select occupied LIS before virtual LIS (default for D)")
     parser.add_argument("--lno-thresh-occ", type=float, default=1e-4,
                         help="occupied density-eigenvalue cutoff for LIS selection")
     parser.add_argument("--lno-thresh-vir", type=float, default=1e-5,
@@ -105,8 +107,8 @@ def main():
     parser.add_argument("--triples-method", choices=("smooth",),
                         default="smooth")
     parser.add_argument("--triples-laplace-points", type=int, default=4)
-    parser.add_argument("--triples-workspace-gib", type=float, default=16.,
-                        help="deterministic (T) cache plus worker scratch in GiB; default 16")
+    parser.add_argument("--triples-workspace-gib", type=float, default=64.,
+                        help="deterministic (T) cache plus worker scratch in GiB; default 64")
     parser.add_argument("--smooth-trace-exponent", type=float, default=5.)
     parser.add_argument("--triples-variance-allocation", choices=("occupied_count", "mp2_energy"),
                         default="occupied_count")
@@ -116,6 +118,8 @@ def main():
     mode.add_argument("--compare-solvers", action="store_true",
                       help="run the deterministic reference and requested stochastic jobs")
     args = parser.parse_args()
+    if args.sequential_virtual is None:
+        args.sequential_virtual = args.matrix_kind == 'D'
     if not math.isfinite(args.triples_workspace_gib) or args.triples_workspace_gib <= 0:
         parser.error('--triples-workspace-gib must be finite and positive')
     if args.resume and args.checkpoint_dir is None:
@@ -176,6 +180,10 @@ def main():
     # Large coordinate-gradient runs need the native packed-integral VJP.
     # The generic JAX AO2MO pullback expands entire auxiliary blocks to s1.
     pyscfad.config.update('pyscfad_moleintor_opt', True)
+    # Attaching response to the converged reference requires the implicit
+    # SCF path. Set it here so ordinary CLI runs need no external config patch.
+    pyscfad.config.update('pyscfad_scf_implicit_diff', True)
+    pyscfad.config.update('pyscfad_scf_first_order_custom', False)
     if args.scf_df_precond:
         # Public CLI totals are decimal MB; this legacy cache cap uses MiB.
         # The preconditioner further limits storage to half actual headroom.
@@ -203,6 +211,7 @@ def main():
         # Missing scf_jk identifies legacy DF runs, independently of the CLI default.
         for key, value, old_default in (
                 ('matrix_kind', args.matrix_kind, 'W'),
+                ('sequential_virtual', args.sequential_virtual, False),
                 ('scf_jk', args.scf_jk, 'df'),
                 ('sgx_grid_level', args.sgx_grid_level, 2),
                 ('sgx_grid_sequence', args.sgx_grid_sequence, True),
@@ -296,6 +305,7 @@ def main():
                     lo_kwargs=boys_options, pair_energy_model='multipole'),
                 selection_options=dict(thresh_occ=args.lno_thresh_occ,
                     matrix_kind=args.matrix_kind,
+                    sequential_virtual=args.sequential_virtual,
                     thresh_vir=args.lno_thresh_vir, internal_rank_threshold=1e-6,
                     triples_laplace_points=args.triples_laplace_points))
             report('Loaded saved Boys/domain/LIS selections; no selection searches')
@@ -475,7 +485,7 @@ def main():
                f"virtual cutoff={args.lno_thresh_vir:g}")
         selection_options = dict( thresh_occ=args.lno_thresh_occ,
                                  matrix_kind=args.matrix_kind,
-
+                                 sequential_virtual=args.sequential_virtual,
                                  thresh_vir=args.lno_thresh_vir,
                                  baseline_controls=baseline, matrix_controls=matrix,
                                  merge_identical=True)
@@ -498,6 +508,7 @@ def main():
                         full_domain=full_domain, physical_fragments=expected_groups,
                         domain_thresholds=asdict(domains.thresholds), mp2_domains=mp2_domains,
                         matrix_kind=args.matrix_kind,
+                        sequential_virtual=args.sequential_virtual,
                         mp2_energy_source=("w_matrix_trace" if args.matrix_kind == "W" else "explicit_mp2_contraction"),
                         mp2_response=f"joint_energy_{args.matrix_kind.lower()}_pullback",
                         pair_energy_model=domains.pair_energy_model,
@@ -636,6 +647,7 @@ def main():
                       domain_thresholds=settings["domain_thresholds"],
                       mp2_domains=settings["mp2_domains"],
                       matrix_kind=args.matrix_kind,
+                      sequential_virtual=args.sequential_virtual,
                       mp2_energy_source=settings["mp2_energy_source"],
                       mp2_response=settings["mp2_response"],
                       triples_mode=args.triples_method,

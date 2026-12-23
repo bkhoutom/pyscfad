@@ -26,6 +26,10 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
     from . import _native_triples as native
     if not getattr(native, 'TRIPLES_CONFIGURABLE_WORKSPACE', False):
         raise RuntimeError('Rebuild the STC native extension for configurable triples workspace')
+    if not getattr(native, 'TRIPLES_AUTOMATIC_WORKSPACE', False):
+        raise RuntimeError('Rebuild pyscfad/cc/cpp for automatic triples workspace allocation')
+    if not getattr(native, 'TRIPLES_BATCH_PER_WORKER', False):
+        raise RuntimeError('Rebuild pyscfad/cc/cpp for one triples block per worker')
     start = time.perf_counter()
     inputs = tuple(np.asarray(x, dtype=np.float64) for x in inputs)
     nodes, weights = np.asarray(nodes), np.asarray(weights)
@@ -38,8 +42,8 @@ def run_mrcc(inputs, nodes, weights, *, with_grad, max_memory,
     ns = inputs[8].shape[1]
     blocks = ns*no*(no+1)//2
     block_bytes = nv**3*8*(2 if with_grad else 1)
-    # Leave more of the native workspace available for parallel worker scratch.
-    batch = min(32, blocks)
+    # Native allocation jointly chooses the team and batch within this ceiling.
+    batch = min(native.TRIPLES_MAX_STREAMING_BLOCKS, blocks)
     cap = os.environ.get('PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB')
     if cap is not None:
         cap = float(cap)

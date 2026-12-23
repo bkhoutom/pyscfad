@@ -78,14 +78,14 @@ def test_molecular_full_occupied_forward_limit():
     controls=dict(mode='deterministic',threads=2)
     def plan(sequential):
         return ccsd.build_static_selections(mf,domains,thresh_occ=0.,thresh_vir=1e-5,
-            matrix_controls=controls,baseline_controls=controls,sequential_virtual=sequential)
+            matrix_kind='W',matrix_controls=controls,baseline_controls=controls,sequential_virtual=sequential)
     options=dict(matrix_controls=controls,baseline_controls=controls,include_hf=True)
     a=ccsd.kernel(mf,static=plan(False),**options)
     b=ccsd.kernel(mf,static=plan(True),**options)
     np.testing.assert_allclose(a,b,atol=2e-10,rtol=0)
     # With a finite occupied cutoff, verify an actual molecular forward solve.
     finite=ccsd.build_static_selections(mf,domains,thresh_occ=3e-5,thresh_vir=1e-5,
-        matrix_controls=controls,baseline_controls=controls,sequential_virtual=True)
+        matrix_kind='W',matrix_controls=controls,baseline_controls=controls,sequential_virtual=True)
     assert np.isfinite(ccsd.kernel(mf,static=finite,**options))
 
 

@@ -146,16 +146,26 @@ Deterministic evaluation uses the MRCC half-Laplace partition through
 `triples_mrcc_point`. Each point builds its connected numerator once and uses
 a combined connected cotangent for the grouped reverse contractions. Occupied
 blocks are cached in batches of at most 128, bounded further by
-`PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB`. No fifth-order global numerator is retained.
-The combined numerator-cache and worker-scratch allowance defaults to 16 GiB.
-Set `triples_controls={"mode": "deterministic", "workspace_gib": 64}` to request
-64 GiB, still bounded by the `max_memory` headroom calculated before the native
+`PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB` if explicitly set. There is no fixed
+numerator-cache memory cap by default. No fifth-order global numerator is retained.
+The combined numerator-cache and worker-scratch allowance defaults to 64 GiB.
+For each point, the allocator chooses the largest worker team that fits both
+worker scratch and one cached block per worker, subject to the OpenMP thread
+limits and available blocks. The batch contains exactly one block per live
+worker, including when OpenMP dynamically reduces the team. Unused headroom is
+left free. The 128-block ceiling and any explicit cache cap still bound the team.
+For example, 54 occupied and 276 virtual orbitals with gradients, 32 available
+threads, and a full 64 GiB allowance select 32 workers and 32 cached blocks,
+using about 56.16 GiB. With 16 GiB, the same system selects nine of each.
+This is a memory-based scheduling policy, not a measured runtime optimum.
+Set `triples_controls={"mode": "deterministic", "workspace_gib": 128}` to request
+128 GiB, still bounded by the `max_memory` headroom calculated before the native
 call. `workspace_gib` must be finite and positive; it is not a total-process
 memory limit. Shared tensors and library allocations are additional, and the
 minimum one-worker/one-block allocation may exceed a very small allowance.
 The `workspace_budget_bytes` diagnostic records the largest effective budget.
-This requires rebuilding the extension with `TRIPLES_CONFIGURABLE_WORKSPACE`.
-The benchmark CLI exposes the same setting as `--triples-workspace-gib 64`.
+This requires rebuilding `pyscfad/cc/cpp` with `TRIPLES_BATCH_PER_WORKER`.
+The benchmark CLI exposes the same setting as `--triples-workspace-gib 128`.
 The leading connected forward work is
 `12 * nq * nS * no*(no+1)/2 * nv**3 * (nv+no)` floating-point operations.
 The implementation preserves full occupied and virtual Fock response, including

@@ -4,6 +4,7 @@ Save accumulated, completed host contributions. Native replay records and
 pullback closures are consumed before this boundary and are never serialized.
 """
 from dataclasses import asdict
+from pyscfad.tools import resource_profile
 
 from ._ccsd_restart_reference import (CCReferenceManager, resume_selections,
                                      save_reference, validate_reference)
@@ -121,9 +122,10 @@ def restore_progress(manager, state, *, with_grad):
 def save_progress(manager, state, records, next_group, weak_done, *, with_grad):
     if manager is None:
         return
-    scalars = {name: float(state.get(name, 0.))
-               for name in ('energy', 'variance', 'baseline_energy', 'weak_energy')}
-    scalars.update(next_group=int(next_group), weak_done=bool(weak_done),
-                   fragments=[asdict(item) for item in records])
-    trees = {name: state[name] for name in ('mf_bar', 'common_bar')} if with_grad else {}
-    manager.save_record('cc-progress', scalars=scalars, trees=trees)
+    with resource_profile.section('stc.cc.progress_checkpoint', next_group=next_group):
+        scalars = {name: float(state.get(name, 0.))
+                   for name in ('energy', 'variance', 'baseline_energy', 'weak_energy')}
+        scalars.update(next_group=int(next_group), weak_done=bool(weak_done),
+                       fragments=[asdict(item) for item in records])
+        trees = {name: state[name] for name in ('mf_bar', 'common_bar')} if with_grad else {}
+        manager.save_record('cc-progress', scalars=scalars, trees=trees)

@@ -125,3 +125,52 @@ def test_default_half_matches_direct_with_one_integral_pass(
         'energy_Eh': float(value), 'max_gradient_difference':
             float(numpy.max(numpy.abs(gradient.coords-ref_gradient.coords))),
         'receipt': receipts[-1]})
+
+
+@pytest.mark.parametrize('matrix_kind', ['D', 'W'])
+def test_batched_lis_matches_direct_four_fragments(molecular_case, monkeypatch, matrix_kind):
+    case = molecular_case
+    static = ccsd.build_static_selections(
+        case.mf, case.domains, thresh_occ=1e-4, thresh_vir=3e-5,
+        matrix_kind=matrix_kind, **cc_options(case.controls, case.controls))
+    if matrix_kind == 'W':
+        from ._saved_selection import save_from_run
+        static = save_from_run(case.mf, static, **cc_options(case.controls, case.controls))
+    triples = ccsd.normalize_triples_controls(dict(mode='deterministic'), ccsd_t=True)
+    receipts = []
+    close = _df_shared.LocalDFReverse.close
+
+    def closed(scope):
+        receipts.append(dict(scope.receipt))
+        close(scope)
+
+    def run(mode, grad):
+        monkeypatch.setenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', mode)
+        state = ccsd.driver._initialize(case.mf, static.mp2_static, case.controls,
+            with_grad=grad, scf_pullback=case.pullback if grad else None)
+        rows = ccsd._run_group(state, static, case.group, case.controls, case.controls,
+            with_grad=grad, verbose_imp=0, ccsd_t=True, triples_controls=triples)
+        bars = state['mf_bar'], state['common_bar']
+        result = ccsd.driver._finish(state, with_grad=grad, include_hf=False)
+        return result, rows, bars
+
+    monkeypatch.setattr(_df_shared.LocalDFReverse, 'close', closed)
+    (reference, ref_grad), ref_rows, ref_bars = run('direct', True)
+    assert receipts[-1]['raw_source_passes'] == 10
+    (value, gradient), rows, bars = run('batched', True)
+    receipt = receipts[-1]
+    assert receipt['raw_source_passes'] == 4
+    assert receipt['lis_batch_size'] == 4
+    assert receipt['half_builds'] == receipt['half_peak_bytes'] == 0
+    assert receipt['geometry_passes'] == receipt['metric_passes'] == 1
+    numpy.testing.assert_allclose(value, reference, atol=3e-12, rtol=0)
+    numpy.testing.assert_allclose(gradient.coords, ref_grad.coords, atol=3e-9, rtol=3e-7)
+    for got, expected in zip(jax.tree.leaves(bars), jax.tree.leaves(ref_bars)):
+        if getattr(got, 'dtype', None) != jax.dtypes.float0:
+            numpy.testing.assert_allclose(got, expected, atol=3e-9, rtol=3e-7)
+    for got, expected in zip(rows, ref_rows):
+        numpy.testing.assert_allclose((got.e_mp2_lis, got.e_ccsd, got.e_triples),
+            (expected.e_mp2_lis, expected.e_ccsd, expected.e_triples), atol=3e-12, rtol=0)
+    energy, _, _ = run('batched', False)
+    assert receipts[-1]['raw_source_passes'] == 2
+    numpy.testing.assert_allclose(energy, reference, atol=3e-12, rtol=0)

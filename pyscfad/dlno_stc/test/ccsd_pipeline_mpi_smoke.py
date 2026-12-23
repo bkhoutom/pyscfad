@@ -38,7 +38,7 @@ def run(output, *, serial=False, gradient=False,
 
     def build_static(mf):
         plan = ccsd.build_static_selections(
-            mf, accept.selection(mf), thresh_occ=1e-4,
+            mf, accept.selection(mf), matrix_kind='W', thresh_occ=1e-4,
             thresh_vir=3e-5, **cc_options(controls, controls),)
         assert all(item is None for item in plan.fragments)
         assert plan.mp2_fragment_energies is None

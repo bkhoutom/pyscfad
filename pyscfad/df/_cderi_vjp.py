@@ -1660,7 +1660,7 @@ def _int3c_mo_packed_density(mo_k, mo_l, z_blk, out=None, *,
                             accumulate=False, workspace=None, symmetric=False):
     """Write coordinate weights, with bounded, reusable packing workspace.
 
-    Small orbital ranks use AO tiles; dense ED ranks retain batched GEMM.
+    Automatic tiling depends on AO count and native kernel availability.
     The tiled worker buffers together occupy no more than one AO-square
     slab, already reserved by the caller's conservative density workspace.
     With ``symmetric=True``, the producer guarantees a symmetric seed and
@@ -1693,11 +1693,9 @@ def _int3c_mo_packed_density(mo_k, mo_l, z_blk, out=None, *,
     backend = _mo_density_backend()
     specialized = symmetric and _half_to_packed_symmetric_tiles is not None
     kernel = _half_to_packed_symmetric_tiles if specialized else _half_to_packed_tiles
-    # C20-sized slabs with 508--872 AOs and LIS ranks through 145 benefit
-    # from the single-product tiles. Preserve the generic ED crossover.
-    min_ao, max_rank = (384, 160) if specialized else (512, 128)
+    min_ao = 384 if specialized else 512
     tiled = (kernel is not None and
-             (backend == 'tiled' or backend == 'auto' and nao >= min_ao and rank <= max_rank))
+             (backend == 'tiled' or (backend == 'auto' and nao >= min_ao)))
     if tiled:
         with dense_blas_threads():
             if kc <= lc:

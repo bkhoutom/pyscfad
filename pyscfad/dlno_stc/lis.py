@@ -70,6 +70,8 @@ class LISSelections:
     fragments: tuple[FragmentLISSelection, ...]
     smooth_frames: object = None
     triples_grid: object = None
+    # Historical wire defaults: old checkpoints omit these fields. New plans
+    # receive their defaults explicitly from ccsd.build_static_selections.
     sequential_virtual: bool = False
     scale_lis_by_target_count: bool = False
     matrix_kind: str = 'W'

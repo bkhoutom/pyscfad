@@ -69,6 +69,10 @@ def test_global_baseline_accounting_and_restart(reference, monkeypatch, tmp_path
         np.testing.assert_allclose(resumed, energy, atol=1e-14)
         np.testing.assert_allclose(resumed_parts.e_mp2_base, parts.e_mp2_base)
         assert all(row.matrix_energy_diagnostic is None for row in resumed_parts.fragments)
+        from pyscfad.dlno_stc import _v_matrices, _restart
+        monkeypatch.setattr(_v_matrices, 'matrix_kernel_version', 'direct_coulomb_v_v1')
+        with pytest.raises(_restart.RestartMismatchError):
+            ccsd.kernel(mf, selected, resume=True, **options)
 
 
 def test_local_mp2_cancellation(reference, monkeypatch):

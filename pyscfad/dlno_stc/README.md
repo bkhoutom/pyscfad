@@ -16,10 +16,10 @@ energy calls for total molecular results. MP2 `kernel` returns correlation
 energy; add `mf.e_tot` for total energy. Forward calls do not create response
 tapes. Use `ccsd_t=True` to include triples.
 
-For CC, W selection is the default; D selection is available with
-`ccsd.build_static_selections(..., matrix_kind="D")`. Both use smooth anchored
+New CC plans use sequential D selection by default. To select W, use
+`ccsd.build_static_selections(..., matrix_kind="W")`. Both use smooth anchored
 LIS frames and the same fragment, CC correction and force workflow.
-Direct Coulomb V selection is available with `matrix_kind="V"` and
+Spin-summed Coulomb/exchange V selection is available with `matrix_kind="V"` and
 `baseline_kind="global"`, using deterministic V and deterministic or stochastic global MP2.
 Every solver mode defaults to deterministic. Stochastic MP2, D/W, CCSD and
 triples remain available explicitly.
@@ -30,7 +30,7 @@ native contractions share CCSD's SciPy BLAS pointer and OpenMP runtime.
 OpenMP owns kernel parallelism with serial BLAS inside workers; the requested
 thread budget is scoped to the call and the caller's dynamic-team policy is
 preserved throughout forward and reverse.
-This covers scalar MP2, summed D/W, per-orbital W and the forward-only sequential W option.
+This covers scalar MP2, summed D/W, per-orbital W and sequential D/W selection and its response.
 The delayed reverse retains the full matrix-exponential derivative, including
 degenerate eigenspaces, and returns cotangents in the original ED frame.
 The deterministic DLNO-CCSD(T) route does not import `_stc_mp2`, Armadillo,
@@ -97,7 +97,8 @@ contributes its MP2 energy once; the weak-domain correction is unchanged.
 With `matrix_kind="D"`, each orbital uses the D provider and its explicit MP2
 scalar. Domain preparation and integral geometry response remain shared.
 
-Each CC/LIS reverse completes before the next solver. Its W cotangents are
+With `half` or `direct`, each CC/LIS reverse completes before the next solver.
+For independent W selection, its W cotangents are
 retained until the group's combined MP2 reverse; coefficient and Fock responses
 are accumulated immediately. Shared RI geometry adjoints are transformed into
 one common domain-basis accumulator, so completed solvers do not retain separate
@@ -132,13 +133,16 @@ checkpoints using the old convention must be rebuilt; restart algorithm ABI
 
 ## Calculation interface
 
-For deterministic sequential W or D selection, pass `sequential_virtual=True` to
-`ccsd.build_static_selections`. This selects the occupied LIS first, projects
+New `ccsd.build_static_selections` plans default to deterministic sequential D
+selection (`matrix_kind="D"`). This selects the occupied LIS first, projects
 the cached full-domain MP2 amplitudes and bare integral contractions onto that
 occupied space, and constructs the virtual matrix there. D projects both amplitude legs;
 W projects the amplitude and bare-integral legs. The physical target block is
 preserved, and the domain MP2 energy and downstream CCSD/(T) treatment are
-unchanged. The default remains independent occupied/virtual W selection.
+unchanged. Set `sequential_virtual=False` for independent D selection.
+Explicit `matrix_kind="W"` or `"V"` defaults to independent selection;
+pass `matrix_kind="W", sequential_virtual=True` for sequential W.
+Existing checkpoints retain their saved matrix and selection settings.
 The forward retains target amplitudes and integral slices only until occupied
 selection, so it needs additional memory. Gradients replay those tensors once
 and include the occupied-selection response through the occupied W/D matrix, the physical targets,
@@ -147,8 +151,8 @@ cutoff crossings require new selections. The reverse contracts the virtual
 seed in the retained occupied space before a small selection VJP, then combines
 its occupied-matrix seed with the direct CC response in the same native replay.
 Native GEMMs use outer OpenMP teams and serial BLAS inside workers.
-Stochastic matrix construction remains unsupported; this option requires
-`matrix_kind="W"` or `"D"`.
+Sequential selection requires deterministic W or D matrices. For stochastic
+D or W selection, set `sequential_virtual=False`.
 
 Set `scale_lis_by_target_count=True` in `ccsd.build_static_selections` to
 interpret both cutoffs per original physical target LMO. A four-target
@@ -267,7 +271,7 @@ integral storage inside `build_mf`; reference-geometry integral files must not
 be attached to displaced molecules. The current Hessian driver uses serial
 gradient calls with the usual native threading.
 
-### Global MP2 baseline and direct Coulomb V selection
+### Global MP2 baseline and Coulomb/exchange V selection
 
 ```python
 domain_thresholds = dlno_stc.BoysDomainThresholds()
@@ -343,23 +347,35 @@ The existing stochastic-CC replica precision mode still requires deterministic
 baseline, matrices and triples because its reported replica error excludes
 their sampling uncertainty.
 
-V uses bare real Coulomb integrals `g[i,j,a,b]=(ia|jb)`, summed over physical
-target indices `i` in the domain input frame:
+V uses bare real Coulomb integrals `g[i,j,a,b]=(ia|jb)` and the closed-shell
+combination `u[i,j,a,b]=2*g[i,j,a,b]-g[i,j,b,a]`, summed over physical target
+indices `i` in the domain input frame:
 
 ```
-V_occ[j,k] = sum(i,a,b) g[i,j,a,b] * g[i,k,a,b]
+V_occ[j,k] = sum(i,a,b) g[i,j,a,b] * u[i,k,a,b]
 V_vir[a,c] = 0.5 * sum(i,j,b) (
-    g[i,j,a,b] * g[i,j,c,b] + g[i,j,b,a] * g[i,j,b,c])
+    g[i,j,a,b] * u[i,j,c,b] + g[i,j,b,a] * u[i,j,b,c])
 ```
 
-There is no exchange contraction or additional spin prefactor in V. Both
-matrices are positive semidefinite, with eigenvalues in Eh squared. The same
+This is the spin-summed `2*J*J - J*K` numerator density, without energy
+denominators; it is not the Gram matrix of `2*J-K` itself. Symmetric and
+antisymmetric virtual-pair channels give equivalent Gram matrices with
+weights 1 and 3. Both occupied and virtual matrices are positive semidefinite
+and have equal traces, with eigenvalues in Eh squared. The same
 `thresh_occ`, `thresh_vir` and optional `scale_lis_by_target_count` apply;
-zero cutoffs still retain the full ED. Density-fitting Gram contractions
-give quartic dense scaling without four-index integrals or MP2 amplitudes.
+zero cutoffs still retain the full ED. The implementation streams one target's
+`(j,a,b)` integrals and spin channels at a time, giving cubic storage and
+quintic dense scaling when all dimensions grow together. It never stores
+the full `(i,j,a,b)` tensor or constructs MP2 amplitudes. The reverse pass
+rebuilds these channels and differentiates both DF factors exactly.
 V has no Laplace-grid dependence and currently accepts deterministic matrix
 controls only. It returns matrices and their response, without an MP2 scalar;
 fragment `matrix_energy_diagnostic` is `None`.
+
+This replaces the previous Coulomb-only V definition. The same numerical
+cutoffs can now retain different spaces; historical Coulomb-only results
+should be labeled accordingly. The matrix kernel version prevents replay or
+checkpoint reuse across these definitions.
 
 Global baselines also support D/W selection; their domain MP2 scalars are then
 diagnostic only. `baseline_kind="domain"` remains the default for D/W, and V
@@ -390,10 +406,9 @@ sampling use their respective error targets. In deterministic D, the scalar
 is evaluated without sampling. As for W, `baseline_controls` does not launch
 an additional strong-domain MP2 calculation.
 
-The matrix choice is saved in selections and checked on restart. Saved
-W selections from the current schema continue to load with W as the default;
-requesting D for a W checkpoint is rejected. The benchmark runner exposes
-the same choice as `--matrix-kind D` and defaults to W.
+Restart checks the saved matrix and selection order. Older checkpoints that
+omit both fields use independent W selection. The benchmark runner defaults
+to sequential D. Pass `--matrix-kind W` to resume an independent W run.
 
 There is one pipeline and no `single_pass` option:
 
@@ -585,7 +600,8 @@ these cutoffs or build selection matrices.
 
 | Keyword | Public API default | Meaning |
 | --- | --- | --- |
-| `matrix_kind` | `"W"` | Use energy-weighted W or amplitude-density D for LIS selection. |
+| `matrix_kind` | `"D"` | Choose amplitude-density D, energy-weighted W, or Coulomb/exchange V with a global baseline. |
+| `sequential_virtual` | `None` → `True` for D, `False` for W/V | Select occupied LIS before constructing the virtual matrix. |
 | `thresh_occ` | Required | Retain external occupied density eigenvectors with `abs(eigenvalue) > thresh_occ`; the internal target span is retained. |
 | `thresh_vir` | Required | Retain virtual density eigenvectors with `abs(eigenvalue) > thresh_vir`. |
 
@@ -603,7 +619,7 @@ selected once from each fragment's density and held fixed during its pullback.
 
 `ccsd.build_static_selections(mf, domains, ...)` requires `thresh_occ` and
 `thresh_vir`, the [LIS cutoffs](#lis-cutoffs) described above. Its other settings
-are `matrix_kind="W"`, `baseline_controls=None`, `matrix_controls=None`, `mp2_grid=None`,
+are `matrix_kind="D"`, `sequential_virtual=None` (sequential for D), `baseline_controls=None`, `matrix_controls=None`, `mp2_grid=None`,
 `internal_rank_threshold=1e-6`, `triples_laplace_points=4` and
 `correlation_auxbasis=None`. `merge_identical=True` is accepted by this builder
 for compatibility; actual preparation grouping occurs during execution.
@@ -731,7 +747,7 @@ Leave it `None` when triples are disabled. Accepted keys are:
 | --- | --- | --- |
 | `mode` | `"deterministic"` | `"stochastic"` samples the asymmetric selected-space partition. |
 | `partition` | `"mrcc"` for deterministic, `"asymmetric"` for stochastic | These are the only supported mode/partition combinations. |
-| `workspace_gib` | `16` | Deterministic (T) numerator-cache plus worker-scratch budget in GiB (1024³ bytes), further bounded by `max_memory` headroom. Finite and positive. |
+| `workspace_gib` | `64` | Deterministic (T) numerator-cache plus worker-scratch budget in GiB (1024³ bytes), further bounded by `max_memory` headroom. Finite and positive. |
 | `nsamples` | Required for stochastic mode | Integer ≥ 2; nominal production budget per fragment in fixed-count mode. Still required with a tolerance. |
 | `energy_tolerance` | Omitted or `0` | A positive value targets total triples energy SE in Eh; `5e-5` Eh is `0.05` mEh. |
 | `pilot_samples` | `10000` | Independent discarded pilot draws per Laplace point per fragment. |
@@ -741,16 +757,22 @@ Leave it `None` when triples are disabled. Accepted keys are:
 | `fragment_energies` | Omitted | Only for `mp2_energy` allocation with previously captured concrete labels; incompatible with plan-based occupied-count allocation. |
 
 Deterministic triples accept `mode`, `partition="mrcc"`, and `workspace_gib`.
-For example, `triples_controls={"mode": "deterministic", "workspace_gib": 64}`
-raises the default 16 GiB workspace allowance to 64 GiB when headroom permits.
+For example, `triples_controls={"mode": "deterministic", "workspace_gib": 128}`
+raises the default 64 GiB workspace allowance to 128 GiB when headroom permits.
 This is an advisory workspace budget, not a total-process memory limit:
 shared tensors and library allocations are additional, and the minimum one
-worker/one block is retained even when it exceeds the budget. The existing
-cache/worker allocation policy remains in effect, so a larger budget does not
-guarantee use of every requested thread. `workspace_budget_bytes` reports the
+worker/one block is retained even when it exceeds the budget. The allocator
+reserves scratch and one cached block for each member of the largest feasible
+worker team. Batch size equals the actual worker count, including dynamically
+reduced OpenMP teams; unused headroom is left free (at most 128 blocks).
+OpenMP thread limits and the number of available blocks also bound the team.
+There is no fixed 3 GiB numerator-cache cap; an explicitly set
+`PYSCFAD_TRIPLES_NUMERATOR_CACHE_MB` remains an optional upper bound.
+The policy maximizes feasible concurrency, not measured throughput.
+`workspace_budget_bytes` reports the
 largest effective native budget across quadrature points. Changing this
 execution setting preserves compatible completed-domain checkpoints. Rebuild
-the native extension to obtain `TRIPLES_CONFIGURABLE_WORKSPACE` support.
+`pyscfad/cc/cpp` to obtain `TRIPLES_BATCH_PER_WORKER` support.
 For energies and forces, triples automatically reuse available cached CCSD
 integral blocks and construct only missing blocks from DF factors once per
 fragment. There is no integral-transform setting.
@@ -798,20 +820,30 @@ under [build and verification](#build-and-verification) and in the
 
 ## Integral storage and memory
 
-Set `PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE` to:
+Choose the cache mode with `PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE` or the
+benchmark runner’s `--fragment-df-mode` option.
 
 - `half`: retain the current group's half-transformed `H_ED[P,mu,p]`. Obtain
   each LIS half transform by rotating H. Release LIS buffers after their
   correction and ED buffers after the W/MP2 response.
 - `direct`: regenerate ordinary three-center integrals for each forward
   transform and coefficient pullback, reducing resident storage.
+- `batched` streams the ordinary three-center integrals once for all LIS
+  forward transforms in a group. It keeps each LIS's own fitted MO pairs,
+  solves one fragment at a time, and replays the integrals once for all LIS
+  coefficient pullbacks. MP2 uses the direct path. No half-transformed
+  integral cache or cross-fragment MO pairs are needed. For LIS dimensions
+  (r_i), the initial factor storage in bytes is `8 * naux * sum(r_i**2)`
+  in double precision. Allow additional memory for the domain inputs,
+  fragment response data, and temporary workspaces.
 
 Gradients and CC energy default to `half`; MP2 energy defaults to `direct`.
 For one ED and `k` LIS solves, direct CC energy requires `1+k` ordinary passes
 and its gradient requires `2*(1+k)`. MP2 requires one ordinary forward pass or
-two for a gradient. Half mode uses one ordinary pass per group. Gradients in
-both modes additionally contract derivative integrals and metric response
-once per group.
+two for a gradient. Half mode uses one ordinary pass per group. Batched
+CC uses two ordinary passes for energy and four for a gradient when the
+group has active LIS fragments. The shared gradient path additionally
+contracts derivative integrals and metric response once per group.
 
 `vvvv_direct=True` separately controls the CC virtual-ladder integral cache.
 `lis_aux_svd_tol` controls LIS auxiliary-space compression (default `None`,
@@ -887,6 +919,17 @@ run. SGX retains its coarse-grid lambda warm start
 and final-grid response solve. This applies to in-memory DF, disk-backed DF,
 and DF-J/SGX-K, with or without a checkpoint directory. Output records
 `scf_response_source="converged_reference"`.
+
+The runner enables standard implicit SCF response itself; no external
+configuration patch is needed to avoid the second SCF solve. New benchmark
+queues must snapshot the current source tree and installed native libraries.
+Reuse historical run configurations for numerical settings, not historical
+source snapshots: those snapshots intentionally retain the implementation
+that produced their results and may predate the SCF/restart improvements.
+Keep `--checkpoint-dir` enabled for each queued system so SCF iterations,
+converged reference, domain progress, lambda and completed force contractions
+are saved automatically. `--resume` uses the compatibility-checked restart
+path described below; it does not bypass identity or checksum validation.
 
 With `--checkpoint-dir`, iteration checkpointing applies to single-stage
 SCF as well as two-stage SGX. This includes ordinary DF-SCF, SGX grid level
@@ -1022,7 +1065,9 @@ Disk request/result exchange, export/import/replay drivers, per-domain MPI
 replica averaging and public fragment-subset/correction-only modes have been
 removed. The old `force_full_domains` alias is removed; use `full_domain`.
 The fixed-value `smooth` and `lis_space` arguments are removed.
-`matrix_kind` is selectable again, with W as the default.
+`matrix_kind` defaults to D with sequential virtual selection for new plans.
+The benchmark runner also defaults to D; use `--no-sequential-virtual` for
+independent D, or `--matrix-kind W` for independent W.
 Use `triples_laplace_points` in place of `smooth_laplace_points`.
 Restart checkpoints remain supported independently of disk solver exchange.
 

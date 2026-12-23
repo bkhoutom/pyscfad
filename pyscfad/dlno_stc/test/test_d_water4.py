@@ -129,21 +129,21 @@ def test_water4_selected_d_matrices_and_pullback_match_canonical_mp2(water4):
                   input_direction_errors=pullback_errors, energy_eh=float(actual['energy'])))
 
 
-def test_water4_untruncated_d_matches_default_w_energy_and_gradient(water4):
+def test_water4_untruncated_default_d_matches_w_energy_and_gradient(water4):
     mol, mf = water4
     static = dlno_stc.build_domain_selections(mf, frozen=4, boys_grouping='system')
     selection = dict(thresh_occ=0., thresh_vir=0.)
-    default_w = ccsd.build_static_selections(mf, static, **selection)
-    explicit_d = ccsd.build_static_selections(mf, static, matrix_kind='D', **selection)
-    assert default_w.lis_static.matrix_kind == 'W'
-    assert explicit_d.lis_static.matrix_kind == 'D'
+    explicit_w = ccsd.build_static_selections(mf, static, matrix_kind='W', **selection)
+    default_d = ccsd.build_static_selections(mf, static, **selection)
+    assert explicit_w.lis_static.matrix_kind == 'W'
+    assert default_d.lis_static.matrix_kind == 'D'
     # Full-space cc-pVDZ triples dominate the runtime. The truncated
     # cc-pVDZ case below exercises (T) with a D-selected LIS.
     options = dict(include_hf=True, ccsd_t=mol.basis == 'sto-3g', return_components=True)
     with config_update('pyscfad_moleintor_opt', True):
-        w_energy, w_gradient, w_components = ccsd.value_and_grad(mol, _build_mf, default_w,
+        w_energy, w_gradient, w_components = ccsd.value_and_grad(mol, _build_mf, explicit_w,
                                                                  **options)
-        d_energy, d_gradient, d_components = ccsd.value_and_grad(mol, _build_mf, explicit_d,
+        d_energy, d_gradient, d_components = ccsd.value_and_grad(mol, _build_mf, default_d,
                                                                  **options)
     np.testing.assert_allclose(d_energy, w_energy, atol=2e-9, rtol=0)
     np.testing.assert_allclose(d_gradient.coords, w_gradient.coords, atol=2e-7, rtol=0)

@@ -10,3 +10,10 @@ target_link_libraries(_ccsd_kernels PRIVATE OpenMP::OpenMP_CXX)
 # BLAS is obtained through SciPy's Cython C API at import time, so this
 # extension uses the same BLAS pool as SciPy, without another BLAS runtime.
 install(TARGETS _ccsd_kernels LIBRARY DESTINATION pyscfad/cc)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_triples_workspace test_triples_workspace.cpp)
+    target_compile_features(test_triples_workspace PRIVATE cxx_std_17)
+    add_test(NAME triples_workspace COMMAND test_triples_workspace)
+endif()

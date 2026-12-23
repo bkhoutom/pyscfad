@@ -238,9 +238,10 @@ saved density. Density-response J/K actions and nuclear derivatives still run
 when needed. Completed CC checkpoints already contain this matrix in
 `common.fock`; new early SCF checkpoints save it as well. Older early checkpoints
 without a Fock matrix are rejected rather than silently rebuilding it.
-SCF-response lambda is saved after each GMRES restart cycle and used as `x0`
-after interruption. A separate converged lambda is saved before force assembly;
-restart checks its residual and skips the solve if it still satisfies tolerance.
+SCF-response lambda is saved after each inner fine-grid GMRES iteration and
+used as `x0` after interruption. The converged record includes the true
+residual norm from the solver. Restart independently checks the residual
+against the current RHS and skips the solve if it still satisfies tolerance.
 Completed shared SGX J/K geometry contractions and the shared disk-backed DF
 geometry contraction are also reused when their seeds match exactly. An
 unfinished contraction restarts at that stage's beginning; derivative setup

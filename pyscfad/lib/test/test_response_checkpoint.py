@@ -23,6 +23,43 @@ def solver(**kwargs):
             tol=1e-10, atol=1e-12, restart=2, maxiter=200, **kwargs))
 
 
+@pytest.mark.parametrize('case', ['cold', 'warm', 'exact', 'zero'])
+def test_fine_residual_is_reused_once_and_rechecked_on_restore(tmp_path, case):
+    diagonal = np.arange(1., 5.).reshape(2, 2)
+    rhs = np.zeros_like(diagonal) if case == 'zero' else diagonal.copy()
+    guess = {'cold': None, 'warm': .1 * rhs, 'exact': np.ones_like(rhs),
+             'zero': np.ones_like(rhs)}[case]
+    calls = []
+
+    def apply(x):
+        calls.append(x.copy())
+        return diagonal * x
+
+    def observe(x):
+        # A callback cannot invalidate the residual of the accepted iterate.
+        x.fill(np.nan)
+
+    obj = manager(tmp_path)
+    try:
+        active = checkpoint.LambdaCheckpoint(obj, solver(callback_type='x', callback=observe))
+        active.prepare(apply, rhs, {})
+        value = active.solve(apply, rhs, guess, restart=4)
+        # One true residual per completed block, plus an initial residual
+        # for a nonzero guess. Zero RHS needs no operator application.
+        initial = int(case in ('warm', 'exact'))
+        assert len(calls) == active.iterations + active.cycles + initial
+        record = obj.load_record('scf-lambda-converged').scalars
+        np.testing.assert_array_equal(value, record['lambda'])
+        assert record['residual_norm'] == pytest.approx(
+            np.linalg.norm(diagonal * value - rhs), abs=1e-15)
+        calls.clear()
+        candidate, valid = active.prepare(apply, rhs, {})
+        assert valid and len(calls) == 1
+        np.testing.assert_array_equal(candidate, value)
+    finally:
+        obj.close()
+
+
 @pytest.mark.parametrize('stop_inner', [1, 3, 5])
 def test_interrupted_gmres_uses_latest_iterate_as_x0(tmp_path, monkeypatch, stop_inner):
     from pyscfad._src.scipy.sparse import linalg

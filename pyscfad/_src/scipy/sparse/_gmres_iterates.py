@@ -33,7 +33,8 @@
 
 Adapted from SciPy 1.17.1, scipy/sparse/linalg/_isolve/iterative.py.
 The Arnoldi/Givens algorithm and convergence tests are retained. PySCFAD
-changes: expose inner iterates and factor the projected triangular solve.
+changes: expose inner iterates, factor the projected triangular solve, and
+return the final true residual norm for the checkpoint writer.
 Used only by eager GMRES when an inner-iterate callback is requested.
 """
 import warnings
@@ -105,7 +106,7 @@ def gmres_with_iterates(A, b, x0=None, *, rtol=1e-5, atol=0., restart=None,
     atol, _ = _get_atol_rtol('gmres', bnrm2, atol, rtol)
 
     if bnrm2 == 0:
-        return b, 0
+        return b, 0, 0.
 
     eps = np.finfo(x.dtype.char).eps
 
@@ -143,8 +144,9 @@ def gmres_with_iterates(A, b, x0=None, *, rtol=1e-5, atol=0., restart=None,
     for iteration in range(maxiter):
         if iteration == 0:
             r = b - matvec(x) if x.any() else b.copy()
-            if np.linalg.norm(r) < atol:  # Are we done?
-                return x, 0
+            rnorm = np.linalg.norm(r)
+            if rnorm < atol:  # Are we done?
+                return x, 0, rnorm
 
         v[0, :] = psolve(r)
         tmp = np.linalg.norm(v[0, :])
@@ -214,7 +216,7 @@ def gmres_with_iterates(A, b, x0=None, *, rtol=1e-5, atol=0., restart=None,
 
         # Legacy exit
         if callback_type == 'legacy' and inner_iter == maxiter:
-            return x, 0 if rnorm <= atol else maxiter
+            return x, 0 if rnorm <= atol else maxiter, rnorm
 
         if callback_type == 'x':
             callback(x)
@@ -234,4 +236,4 @@ def gmres_with_iterates(A, b, x0=None, *, rtol=1e-5, atol=0., restart=None,
         ptol = presid * min(ptol_max_factor, atol / rnorm)
 
     info = 0 if (rnorm <= atol) else maxiter
-    return x, info
+    return x, info, rnorm

@@ -47,7 +47,10 @@ def _matvec_to_scipy(matvec, b):
 def gmres(A_or_matvec, b, x0=None, *,
           tol=1e-05, atol=None, restart=None, maxiter=None, M=None,
           callback=None, callback_type=None, warm_start=None, log=None,
-          iterate_callback=None):
+          iterate_callback=None, return_residual_norm=False):
+    """Optionally expose the true residual already computed by the inner-iterate solver."""
+    if return_residual_norm and iterate_callback is None:
+        raise ValueError('return_residual_norm requires the inner-iterate GMRES solver')
     if warm_start is not None and x0 is None:
         x0 = warm_start(A_or_matvec, b, tol=tol, atol=atol, M=M,
                         restart=restart, maxiter=maxiter)
@@ -106,10 +109,10 @@ def gmres(A_or_matvec, b, x0=None, *,
                                        extra_vectors=3 if iterate_callback is not None else 0)):
         if iterate_callback is not None:
             from ._gmres_iterates import gmres_with_iterates
-            u, info = gmres_with_iterates(A, b.ravel(), x0=x0, rtol=tol, atol=atol,
-                                         restart=restart, maxiter=maxiter, M=M,
-                                         callback=callback, callback_type=callback_type,
-                                         iterate_callback=iterate_callback)
+            u, info, rnorm = gmres_with_iterates(
+                A, b.ravel(), x0=x0, rtol=tol, atol=atol, restart=restart,
+                maxiter=maxiter, M=M, callback=callback, callback_type=callback_type,
+                iterate_callback=iterate_callback)
         elif scipy.__version__ < '1.12':
             u, info = scipy_gmres(A, b.ravel(), x0=x0, tol=tol, atol=atol,
                                   restart=restart, maxiter=maxiter, M=M,
@@ -135,6 +138,8 @@ def gmres(A_or_matvec, b, x0=None, *,
     # expensive operator application here.
     if not numpy.isfinite(u).all():
         raise RuntimeError('scipy gmres returned a nonfinite solution.')
+    if return_residual_norm:
+        return u.reshape(b.shape), info, rnorm
     return u.reshape(b.shape), info
 
 

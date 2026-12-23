@@ -920,6 +920,18 @@ and final-grid response solve. This applies to in-memory DF, disk-backed DF,
 and DF-J/SGX-K, with or without a checkpoint directory. Output records
 `scf_response_source="converged_reference"`.
 
+For both fresh and resumed references, `restore_scf` checks the saved RHF
+occupations, overlap orthonormality and generalized eigenproblem once. It
+reuses the orbitals and energies in the density projector's analytic
+derivative during both lambda setup and force assembly. Domain and orbital
+derivatives accumulate on the same AO Fock, so a nonzero correlation RHS
+requires one density-response J/K pair before GMRES. The stationary RHF
+gradient uses the fixed-density integral derivatives and the overlap term
+`-Tr(W dS)`, where W is the occupied energy-weighted density. These
+contributions share the geometry contractions with the correlation response.
+The lambda RHS and solution can change relative to earlier versions. Compare
+the total nuclear gradients when checking agreement.
+
 The runner enables standard implicit SCF response itself; no external
 configuration patch is needed to avoid the second SCF solve. New benchmark
 queues must snapshot the current source tree and installed native libraries.
@@ -1033,7 +1045,9 @@ supplies the latest committed lambda as `x0`, rebuilding the Krylov basis; it
 does not resume the exact old Krylov state. Earlier checkpoints saved only at
 block boundaries remain readable.
 `records/scf-lambda-converged/state.h5` is committed separately, immediately
-after convergence and before the external derivative contractions. On restart,
+after convergence and before the external derivative contractions. The writer
+checks the true, unpreconditioned residual norm computed by fine GMRES for
+the returned vector. This saves one operator evaluation. On restart,
 the current operator checks its true residual against the current RHS and
 tolerance. A valid solution skips GMRES and preconditioner construction; a
 solution that no longer meets tolerance becomes an initial guess for refinement.

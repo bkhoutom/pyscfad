@@ -10,8 +10,25 @@ import pytest
 from pyscfad import config_update, gto, scf
 from pyscfad.dlno_stc import driver
 from pyscfad.dlno_stc import _ccsd_restart_reference as checkpoint
-from pyscfad.scf._restart import restore_scf
+from pyscfad.scf._restart import _check_saved_orbitals, restore_scf
 from pyscfad.tools import linear_solver
+
+
+def test_saved_orbitals_are_checked_before_projector_reuse():
+    from types import SimpleNamespace
+    mf = SimpleNamespace(conv_tol_grad=1.e-6)
+    s = np.diag([1., 4.])
+    fock = np.diag([-1., 2.])
+    c = np.diag([1., .5])
+    e = np.array([-1., .5])
+    occ = np.array([2., 0.])
+    _check_saved_orbitals(mf, s, fock, c, e, occ)
+    with pytest.raises(ValueError, match='orthonormal'):
+        _check_saved_orbitals(mf, s, fock, 2*c, e, occ)
+    with pytest.raises(ValueError, match='Fock'):
+        _check_saved_orbitals(mf, s, fock, c, e + .01, occ)
+    with pytest.raises(ValueError, match='gap'):
+        _check_saved_orbitals(mf, s, fock, c, e, occ[::-1])
 
 
 @pytest.mark.parametrize('backend', ['df', 'df-opt', 'df-ooc', 'sgx'])
@@ -70,16 +87,31 @@ def test_restored_root_retains_orbital_and_shared_fock_response(tmp_path, monkey
         original_bytes = (tmp_path / '.scf-reference.h5').read_bytes()
 
         def forbidden(*args, **kwargs):
-            raise AssertionError('restart ran an SCF solve or forward Fock build')
+            raise AssertionError('restart repeated SCF, forward Fock or diagonalization')
 
         monkeypatch.setattr(scf.hf, 'kernel', forbidden)
         monkeypatch.setattr(scf.hf, '_scf', forbidden)
         monkeypatch.setattr(scf.hf.SCF, 'get_init_guess', forbidden)
         monkeypatch.setattr(scf.hf.SCF, 'get_fock', forbidden)
+        monkeypatch.setattr(scf.hf.SCF, 'eig', forbidden)
         monkeypatch.setattr(scf.hf.RHF, 'get_veff', forbidden)
         if backend == 'sgx':
+            from pyscfad._src.implicit_diff import is_implicit_diff_solve_matvec
+            from pyscfad.sgx import _dfj, _sgx_grad
             from pyscfad.sgx.sgx import _Backend
             monkeypatch.setattr(_Backend, 'primal_jk', forbidden)
+            responses = []
+
+            def counted(fn):
+                def apply(*args, **kwargs):
+                    if not is_implicit_diff_solve_matvec():
+                        responses.append(fn)
+                    return fn(*args, **kwargs)
+                return apply
+
+            expected_responses = [_dfj.density_response, _sgx_grad.density_response]
+            for module in (_dfj, _sgx_grad):
+                monkeypatch.setattr(module, 'density_response', counted(module.density_response))
         else:
             from pyscfad.df import _df_jk_opt, df_jk
             monkeypatch.setattr(_df_jk_opt, 'get_jk', forbidden)
@@ -93,6 +125,8 @@ def test_restored_root_retains_orbital_and_shared_fock_response(tmp_path, monkey
             return checkpoint.restore_scf_reference(new_mf(m), saved)
 
         actual, value, grad, fock = evaluate(restored)
+        if backend == 'sgx':
+            assert responses == expected_responses
         for name, array in saved['canonical'].items():
             np.testing.assert_array_equal(getattr(actual, name), array)
         np.testing.assert_allclose(value, expected, atol=2e-11, rtol=0.)

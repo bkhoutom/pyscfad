@@ -132,11 +132,15 @@ class LambdaCheckpoint:
         def complete_block(value):
             self.cycles += 1
             if original_callback is not None:
-                original_callback(value)
+                # A callback must not mutate the iterate after its true
+                # residual has already been evaluated by GMRES.
+                original_callback(value.copy())
 
-        value, info = gmres(matvec, b, callback=complete_block, callback_type='x',
-                            iterate_callback=save_iterate, **options)
-        residual = np.linalg.norm(np.asarray(matvec(value)) - self.b)
+        # The fine solver checks ||b - A x|| on this exact iterate. Keep the
+        # independent matvec in prepare() for a previously saved solution.
+        value, info, residual = gmres(
+            matvec, b, callback=complete_block, callback_type='x',
+            iterate_callback=save_iterate, return_residual_norm=True, **options)
         threshold = self.threshold(self.b, kwargs)
         if info != 0 or not np.isfinite(residual) or residual > threshold:
             self._save('scf-lambda-iterate', value)

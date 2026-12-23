@@ -32,6 +32,46 @@ def _fock_from_saved(mf, density, hcore, saved_fock):
     return saved_fock + (live - ops.stop_grad(live))
 
 
+def _check_saved_orbitals(mf, overlap, fock, coeff, energies, occupation):
+    """Check the numerical RHF root once, outside the differentiated graph."""
+    occupied = occupation > 0
+    if occupied.any() and (~occupied).any():
+        if energies[occupied].max() >= energies[~occupied].min():
+            raise ValueError('saved RHF occupations have no positive occupied-virtual gap')
+    # The last SCF check builds F at the *updated* density. Its eigenproblem
+    # agrees with the saved orbitals to the SCF tolerance, not machine epsilon.
+    tol = mf.conv_tol_grad if mf.conv_tol_grad is not None else numpy.sqrt(mf.conv_tol)
+    tol = max(1.e-9, 10 * tol)
+    overlap = ops.to_numpy(overlap)
+    # Limit temporary storage for the large AO matrices. A complete check
+    # also catches a mismatched virtual subspace or orbital energy ordering.
+    for first in range(0, coeff.shape[1], 512):
+        cols = slice(first, first + 512)
+        sc = overlap @ coeff[:, cols]
+        gram = coeff.T @ sc
+        i = numpy.arange(gram.shape[1])
+        gram[first + i, i] -= 1.
+        if not numpy.max(numpy.abs(gram)) <= 1.e-7:
+            raise ValueError('saved RHF orbitals are not overlap-orthonormal')
+        residual = fock @ coeff[:, cols] - sc * energies[cols]
+        if not numpy.max(numpy.abs(residual)) <= tol:
+            raise ValueError('saved RHF orbitals and energies disagree with the saved Fock')
+
+
+def _stationary_rhf_energy(mf, density, hcore, overlap, saved_fock, factors, occ_energy):
+    """Attach the analytic first derivative of a converged RHF energy.
+
+    Only integral and nuclear derivatives enter at fixed density, plus the
+    Pulay term -Tr(W dS). The saved effective potential still contributes to
+    the shared geometry pullback, but needs no density response or lambda.
+    """
+    fixed = ops.stop_grad(density)
+    fock = _fock_from_saved(mf, fixed, hcore, saved_fock)
+    energy = mf.energy_tot(fixed, hcore, fock - hcore)
+    weighted_density = (factors * occ_energy) @ factors.T
+    return energy - np.einsum('ij,ji->', weighted_density, overlap - ops.stop_grad(overlap))
+
+
 def restore_scf(mf, canonical, *, fock=None):
     """Install saved RHF values and attach their implicit nuclear response.
 
@@ -66,6 +106,7 @@ def restore_scf(mf, canonical, *, fock=None):
         raise ValueError('invalid saved RHF reference')
     mf.build(mf.mol)
     overlap = mf.get_ovlp(mf.mol)
+    _check_saved_orbitals(mf, overlap, saved_fock, coeff, energies, occupation)
     hcore = mf.get_hcore(mf.mol, s1e=overlap)
     factors = coeff[:, occupation > 0] * numpy.sqrt(occupation[occupation > 0])
     saved_density = (coeff * occupation) @ coeff.T
@@ -80,16 +121,17 @@ def restore_scf(mf, canonical, *, fock=None):
         # trial vectors go through its derivative, never this cached primal.
         del root_factors
         fock = _fock_from_saved(current, dm, h1e, saved_fock)
-        energy, coeff = current.eig(fock, s1e)
-        occ = current.get_occ(energy, coeff)
-        hf._stash_dfjk_mo_data(current, coeff, occ, s1e)
+        # Both density primitives differentiate the generalized eigenproblem
+        # explicitly, including dS. Use the same checked orbitals for the
+        # implicit Jacobian and the external (geometry) pullback.
+        hf._stash_dfjk_mo_data(current, coeff, occupation, s1e)
         nocc = current.mol.nelectron // 2
-        if (backend is not None and numpy.all(occ[:nocc] == 2)
-                and numpy.all(occ[nocc:] == 0)):
-            dm = hf._density_from_fock_rhf(fock, s1e, energy, coeff, nocc)
+        if (backend is not None and numpy.all(occupation[:nocc] == 2)
+                and numpy.all(occupation[nocc:] == 0)):
+            dm = hf._density_from_fock_rhf(fock, s1e, energies, coeff, nocc)
         else:
-            dm = hf._density_from_fock(fock, s1e, energy, coeff, occ)
-        return dm, (energy, coeff, occ)
+            dm = hf._density_from_fock(fock, s1e, energies, coeff, occupation)
+        return dm, (energies, coeff, occupation)
 
     if backend is not None:
         from pyscfad.tools.linear_solver import eager_gmres
@@ -113,10 +155,11 @@ def restore_scf(mf, canonical, *, fock=None):
     # generalized eigenproblem at that reference.
     mo_energy, mo_coeff = hf.mo_from_fock_eq78(fock, overlap, energies, coeff)
     hf._stash_dfjk_mo_data(mf, mo_coeff, occupation, overlap)
-    final_density = mf.make_rdm1(mo_coeff, occupation)
-    final_fock = _fock_from_saved(mf, final_density, hcore, saved_fock)
-    energy = mf.energy_tot(final_density, hcore, final_fock - hcore)
-    record(mf, overlap, final_fock)
+    # Domain and orbital cotangents meet at the same Fock before the single
+    # density pullback. Only the correlation terms drive the implicit solve.
+    record(mf, overlap, fock)
+    energy = _stationary_rhf_energy(mf, density, hcore, overlap, saved_fock,
+                                    factors, energies[occupation > 0])
     mf.mo_energy, mf.mo_coeff, mf.mo_occ = mo_energy, mo_coeff, occupation
     # Keep the original scalar as well as its derivative; the replayed
     # integral reduction can differ by a few ulps.

@@ -41,10 +41,13 @@ def test_metric_tapes_only_for_gradient(molecule, monkeypatch, with_grad):
 
 @pytest.mark.parametrize('scope', ['system', 'domain'])
 @pytest.mark.parametrize('with_grad', [False, True])
-@pytest.mark.parametrize('cache_mode', ['direct', 'half'])
+@pytest.mark.parametrize('cache_mode', [None, 'direct', 'half'])
 def test_one_metric_and_factorization_per_mp2_group(molecule, monkeypatch,
                                                   scope, with_grad, cache_mode):
-    monkeypatch.setenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', cache_mode)
+    if cache_mode is None:
+        monkeypatch.delenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', raising=False)
+    else:
+        monkeypatch.setenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', cache_mode)
     mf = _mf(molecule)
     static = (dlno_stc.build_domain_selections(
         mf, frozen=1, full_domain=True, boys_grouping='molecule')
@@ -93,6 +96,7 @@ def test_one_metric_and_factorization_per_mp2_group(molecule, monkeypatch,
     np.testing.assert_allclose(energy, expected, atol=3e-10, rtol=0)
     assert counts == dict(metric=1, cholesky=1)
     assert len(receipts) == 1
+    assert receipts[0]['cache_mode'] == (cache_mode or 'direct')
     assert receipts[0]['geometry_passes'] == int(with_grad)
     assert receipts[0]['metric_passes'] == int(with_grad)
     half = cache_mode == 'half'

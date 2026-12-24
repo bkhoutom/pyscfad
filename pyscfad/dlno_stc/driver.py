@@ -549,7 +549,7 @@ def _finish_response(state, energy, mf_bar, *, include_hf):
 
 @contextmanager
 def _mp2_df_scope(state, atoms=None, aux_atoms=None, *, with_grad=True):
-    """Retain the metric; default to resident H only for domain pullbacks."""
+    """Share the metric and default to direct MP2 energy and gradient transforms."""
     from pyscfad.lno import _df_shared
     mf = state['mf']
     if not hasattr(mf, 'mol'):
@@ -566,7 +566,7 @@ def _mp2_df_scope(state, atoms=None, aux_atoms=None, *, with_grad=True):
                                   **basis_kwargs(basis)) as shared:
         if domain_scope:
             from ._df_inputs import configure_cache
-            configure_cache(shared, default='half' if with_grad else 'direct')
+            configure_cache(shared, default='direct')
         yield shared
 
 

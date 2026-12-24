@@ -155,9 +155,9 @@ compilation caches at eager calculation boundaries. It preserves live derivative
 tapes and scientific settings, but increases compilation time and does not
 guarantee a fixed RAM ceiling. `PYSCFAD_DLNO_RESOURCE_PROFILE=1` logs the cleanup
 stages and their measured memory changes.
-The launcher defaults to this cache cleanup, direct local DF inputs with shared
-disk-backed adjoints, synchronous JAX CPU dispatch, and disabled Eigen multithreading;
-explicit environment values override those defaults. `PJRT_NPROC` still follows
+The launcher defaults to this cache cleanup, batched LIS factors,
+synchronous JAX CPU dispatch, and disabled Eigen multithreading.
+Explicit environment values override those defaults. `PJRT_NPROC` still follows
 `THREADS`, so the JAX CPU worker pools use the requested parallelism.
 
 This example explicitly keeps the separate occupied-factor cache for the SCF response off.
@@ -188,12 +188,10 @@ Use a PySCF installation with OpenMP enabled to parallelize integral constructio
 as well as the STC extension. Configure Armadillo/BLAS library discovery for the
 selected environment as described in the build instructions.
 
-The current branch also supports resident half-transformed DF inputs. Set
-`PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE=half` to enable them for this example;
-the core driver defaults to `half`, while these launchers retain the measured
-lower-memory `direct` policy. Both modes share the local integral adjoints.
-Resident inputs consume additional memory; the main guide explains their
-lifetime and the advisory process-memory policy.
+The CCSD(T) driver batches LIS factors by default for energies and gradients.
+Set `PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE=direct` to reproduce the previous
+low-memory setting or `half` to retain half-transformed integrals. The bulk
+SGX script explicitly requests `half` to reproduce its original benchmark.
 
 The component timings above are historical measurements. Checkpoint
 compatibility is checked against the current selections, settings and code;

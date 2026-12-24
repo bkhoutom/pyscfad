@@ -837,7 +837,8 @@ benchmark runner’s `--fragment-df-mode` option.
   in double precision. Allow additional memory for the domain inputs,
   fragment response data, and temporary workspaces.
 
-Gradients and CC energy default to `half`; MP2 energy defaults to `direct`.
+CCSD(T) energies and gradients default to `batched`. MP2 energies and
+gradients default to `direct`. Explicit mode settings override these defaults.
 For one ED and `k` LIS solves, direct CC energy requires `1+k` ordinary passes
 and its gradient requires `2*(1+k)`. MP2 requires one ordinary forward pass or
 two for a gradient. Half mode uses one ordinary pass per group. Batched
@@ -1175,7 +1176,7 @@ python examples/dlno_stc/water_16_ccsd_t_gradient.py --help
 | [water_tetramer.py](../../examples/dlno_stc/water_tetramer.py) | Standalone scalar domain MP2; `--energy-only` skips forces and `--mode stochastic` selects scalar sampling. |
 | [water_tetramer_full.py](../../examples/dlno_stc/water_tetramer_full.py) | Standalone system-scope MP2 with scalar energy/response. |
 | [smooth_force_compare.py](../../examples/dlno_stc/smooth_force_compare.py) | General smooth CCSD(T) force comparison. Deterministic unless `--seeds` is supplied. Defaults to molecular grouping, zero LIS cutoffs, 32 threads and an 800000 MB process budget. |
-| [benchmark_lno_w_triples.py](../../examples/dlno_stc/benchmark_lno_w_triples.py) | C5H6 molecular or atom-grouped alkane/water runner. Deterministic by default; `--compare-solvers` or `--stochastic-only` requires `--targets-meh` and `--seeds`. Exposes process/DF budgets, half/direct storage and a `--domain-thresholds` JSON input. |
+| [benchmark_lno_w_triples.py](../../examples/dlno_stc/benchmark_lno_w_triples.py) | C5H6 molecular or atom-grouped alkane/water runner. Deterministic by default. Both `--compare-solvers` and `--stochastic-only` require `--targets-meh` and `--seeds`. Exposes process/DF budgets, batched, direct or half storage and a `--domain-thresholds` JSON input. |
 | [water_16_ccsd_t_gradient.py](../../examples/dlno_stc/water_16_ccsd_t_gradient.py) | Water-cluster force runner with explicit stochastic triples; see the [water example guide](../../examples/dlno_stc/README_water_16.md) for its launcher defaults. |
 | [run_water_16_bulk_sgx.sh](../../examples/dlno_stc/run_water_16_bulk_sgx.sh) | Archived bulk-water16 geometry and domain parameters, `pair_energy=5e-6`, LIS cutoffs `1e-4`/`3e-5`, generated SGX and packed CC ladder. Explicitly deterministic W, CCSD and (T), with three fitted (T) points per LIS. |
 

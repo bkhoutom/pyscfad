@@ -333,9 +333,9 @@ def build_static_selections(mf, mp2_static, *, thresh_occ, thresh_vir,
     LIS orbitals are selected directly in the orthonormal ED, retaining
     normalized domain projections of the physical Boys targets. Domain space
     is the only supported definition. Zero cutoffs retain the full ED.
-    Resident H_ED reuse is the default for energies and gradients; set
-    PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE=direct for regeneration or
-    batched to share raw integral blocks across LIS transformations.
+    Energies and gradients share raw integral blocks across LIS transforms
+    by default. Set PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE to direct for
+    per-fragment regeneration or half for resident H_ED reuse.
     """
     if matrix_kind not in ('D', 'W', 'V'):
         raise ValueError("matrix_kind must be 'D', 'W' or 'V'")

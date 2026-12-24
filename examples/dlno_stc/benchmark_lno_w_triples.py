@@ -92,8 +92,8 @@ def main():
     parser.add_argument("--df-memory-mb", type=float, default=4000,
                         help="shared working-memory budget for SCF J/K and correlation DF")
     parser.add_argument("--fragment-df-mode", choices=("direct", "batched", "half"),
-                        default=os.environ.get('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', 'half'),
-                        help="regenerate local integrals, batch LIS factors, or retain H_ED for one-pass reuse (default)")
+                        default=os.environ.get('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', 'batched'),
+                        help="regenerate local integrals, batch LIS factors (default), or retain H_ED for one-pass reuse")
     parser.add_argument("--cc-conv-tol", type=float, default=1e-7)
     parser.add_argument("--cc-conv-tol-normt", type=float, default=1e-5)
     parser.add_argument("--matrix-kind", choices=("W", "D"), default="D",

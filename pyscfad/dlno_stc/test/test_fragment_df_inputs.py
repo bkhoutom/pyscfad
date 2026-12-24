@@ -52,7 +52,7 @@ def molecular_case(tmp_path_factory):
 
 @pytest.mark.parametrize('triples_mode', ['stochastic', 'deterministic'])
 @pytest.mark.parametrize('auxiliary_tolerance', [None, 1e-4])
-def test_default_half_matches_direct_with_one_integral_pass(
+def test_explicit_half_matches_direct_with_one_integral_pass(
         molecular_case, monkeypatch, triples_mode, auxiliary_tolerance):
     case = molecular_case
     controls = dict(mode=triples_mode)
@@ -68,10 +68,7 @@ def test_default_half_matches_direct_with_one_integral_pass(
         close(scope)
     monkeypatch.setattr(_df_shared.LocalDFReverse, 'close', closed)
     def run(mode):
-        if mode is None:
-            monkeypatch.delenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', raising=False)
-        else:
-            monkeypatch.setenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', mode)
+        monkeypatch.setenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', mode)
         state = ccsd.driver._initialize(case.mf, case.domains, case.controls,
             with_grad=True, scf_pullback=case.pullback)
         records = ccsd._run_group(state, static, case.group,
@@ -93,7 +90,7 @@ def test_default_half_matches_direct_with_one_integral_pass(
         assert len(reads) == 1, 'LIS and backward must reuse H_ED'
         yield from generate(*args, **kwargs)
     monkeypatch.setattr(_df_direct, '_generate_local_raw_int3c_blocks', once)
-    value, gradient, records, bars = run(None)
+    value, gradient, records, bars = run('half')
     assert reads == [1]
     receipt = receipts[-1]
     assert receipt['cache_mode'] == 'half'
@@ -128,7 +125,7 @@ def test_default_half_matches_direct_with_one_integral_pass(
 
 
 @pytest.mark.parametrize('matrix_kind', ['D', 'W'])
-def test_batched_lis_matches_direct_four_fragments(molecular_case, monkeypatch, matrix_kind):
+def test_default_batched_lis_matches_direct_four_fragments(molecular_case, monkeypatch, matrix_kind):
     case = molecular_case
     static = ccsd.build_static_selections(
         case.mf, case.domains, thresh_occ=1e-4, thresh_vir=3e-5,
@@ -144,8 +141,7 @@ def test_batched_lis_matches_direct_four_fragments(molecular_case, monkeypatch, 
         receipts.append(dict(scope.receipt))
         close(scope)
 
-    def run(mode, grad):
-        monkeypatch.setenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', mode)
+    def run(grad):
         state = ccsd.driver._initialize(case.mf, static.mp2_static, case.controls,
             with_grad=grad, scf_pullback=case.pullback if grad else None)
         rows = ccsd._run_group(state, static, case.group, case.controls, case.controls,
@@ -155,10 +151,13 @@ def test_batched_lis_matches_direct_four_fragments(molecular_case, monkeypatch, 
         return result, rows, bars
 
     monkeypatch.setattr(_df_shared.LocalDFReverse, 'close', closed)
-    (reference, ref_grad), ref_rows, ref_bars = run('direct', True)
+    monkeypatch.setenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', 'direct')
+    (reference, ref_grad), ref_rows, ref_bars = run(True)
     assert receipts[-1]['raw_source_passes'] == 10
-    (value, gradient), rows, bars = run('batched', True)
+    monkeypatch.delenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE')
+    (value, gradient), rows, bars = run(True)
     receipt = receipts[-1]
+    assert receipt['cache_mode'] == 'batched'
     assert receipt['raw_source_passes'] == 4
     assert receipt['lis_batch_size'] == 4
     assert receipt['half_builds'] == receipt['half_peak_bytes'] == 0
@@ -171,6 +170,7 @@ def test_batched_lis_matches_direct_four_fragments(molecular_case, monkeypatch, 
     for got, expected in zip(rows, ref_rows):
         numpy.testing.assert_allclose((got.e_mp2_lis, got.e_ccsd, got.e_triples),
             (expected.e_mp2_lis, expected.e_ccsd, expected.e_triples), atol=3e-12, rtol=0)
-    energy, _, _ = run('batched', False)
+    energy, _, _ = run(False)
+    assert receipts[-1]['cache_mode'] == 'batched'
     assert receipts[-1]['raw_source_passes'] == 2
     numpy.testing.assert_allclose(energy, reference, atol=3e-12, rtol=0)

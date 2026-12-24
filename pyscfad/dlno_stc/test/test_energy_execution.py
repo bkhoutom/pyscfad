@@ -68,8 +68,8 @@ def test_native_energy_restores_threads_on_failure(monkeypatch):
 
 
 @pytest.mark.parametrize('with_grad', [False, True])
-@pytest.mark.parametrize('override', [None, 'direct', 'half'])
-def test_energy_df_default_and_explicit_override(monkeypatch, with_grad, override):
+@pytest.mark.parametrize('override', [None, 'direct', 'batched', 'half'])
+def test_mp2_df_default_and_explicit_override(monkeypatch, with_grad, override):
     from pyscfad.lno import _df_shared, _df_half
     monkeypatch.delenv('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', raising=False)
     if override is not None:
@@ -85,6 +85,6 @@ def test_energy_df_default_and_explicit_override(monkeypatch, with_grad, overrid
     state = {'mf': SimpleNamespace(mol=object())}
     with driver._mp2_df_scope(state, atoms=np.array([0]), with_grad=with_grad) as actual:
         assert actual is shared
-        expected = override or ('half' if with_grad else 'direct')
+        expected = override or 'direct'
         assert shared.receipt['cache_mode'] == expected
         assert (shared.half is not None) == (expected == 'half')

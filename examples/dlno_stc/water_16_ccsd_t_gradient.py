@@ -78,7 +78,7 @@ def main():
             ('JAX_CPU_ENABLE_ASYNC_DISPATCH', 'false'),
             ('XLA_FLAGS', '--xla_cpu_multi_thread_eigen=false'),
             ('PYSCFAD_STC_CLEAR_JAX_CACHES', '1'),
-            ('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', 'direct'),
+            ('PYSCFAD_LNO_SHARED_LOCAL_DF_CACHE_MODE', 'batched'),
             ('PYSCFAD_SCF_OCCUPIED_CACHE', '0')):
         os.environ.setdefault(name, value)
     output = args.output_dir.resolve()
